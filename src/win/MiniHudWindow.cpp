@@ -9,6 +9,9 @@
 #include <dwmapi.h>
 #endif
 
+// d2d1.h declares ID2D1RenderTarget::DrawText, which winuser.h's DrawText macro renames to
+// DrawTextW while UNICODE is defined (always the case for this project), so call it as such.
+
 namespace tpfan {
 
 MiniHudWindow::~MiniHudWindow() {

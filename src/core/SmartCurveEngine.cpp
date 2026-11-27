@@ -480,8 +480,10 @@ bool SmartCurveEngine::StepCycle(const std::string& timestampStr) {
                               (!snapshot_.manualFansLinked || config_.dualFanIndependent) &&
                               ((raw.fan2Ctrl > 0 && raw.fan2Ctrl != 0x80) ||
                                (raw.fan2Ctrl == 0x80 && maxTemp >= highWarnInternalC));
-    const bool f1Stalled = f1ShouldSpin && (raw.fan1Rpm == 0);
-    const bool f2Stalled = f2ShouldSpin && (raw.fan2Rpm == 0);
+    // A transport without a tachometer (WMI/ACPI tier) reports rpmValid == false, where 0 RPM
+    // means "unknown" rather than "stalled", so it must never raise a fan-failure alarm.
+    const bool f1Stalled = raw.rpmValid && f1ShouldSpin && (raw.fan1Rpm == 0);
+    const bool f2Stalled = raw.rpmValid && f2ShouldSpin && (raw.fan2Rpm == 0);
     if (f1Stalled || f2Stalled) {
         fanStallCycles_++;
     } else {

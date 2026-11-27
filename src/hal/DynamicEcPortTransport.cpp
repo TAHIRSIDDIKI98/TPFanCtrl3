@@ -22,6 +22,25 @@ constexpr uint8_t kEcFlagIbf = 0x02;
 constexpr uint8_t kEcCmdRead = 0x80;
 constexpr uint8_t kEcCmdWrite = 0x81;
 
+#ifdef _WIN32
+// Holds the EC access mutant for the duration of one EC transaction so the ACPI EC driver
+// cannot interleave with a raw port handshake.
+class EcMutexGuard {
+public:
+    explicit EcMutexGuard(void* handle) : handle_(static_cast<HANDLE>(handle)) {
+        if (handle_) WaitForSingleObject(handle_, 2000);
+    }
+    ~EcMutexGuard() {
+        if (handle_) ReleaseMutex(handle_);
+    }
+    EcMutexGuard(const EcMutexGuard&) = delete;
+    EcMutexGuard& operator=(const EcMutexGuard&) = delete;
+
+private:
+    HANDLE handle_ = nullptr;
+};
+#endif
+
 } // namespace
 
 DynamicEcPortTransport::DynamicEcPortTransport(const ThinkPadModelProfile& profile)
@@ -78,12 +97,15 @@ bool DynamicEcPortTransport::TryInitPawnIO() {
         return false;
     }
 
+    // Service reachability probe only: every module candidate below opens its own executor.
     void* handle = nullptr;
     if (openFn(&handle) < 0 || !handle) {
         EmitDebug("pawnio_open failed (PawnIO kernel service not installed or inaccessible).");
         FreeLibrary(mod);
         return false;
     }
+    closeFn(handle);
+    handle = nullptr;
 
     // Locate compiled PawnIO LPC/EC module binary without external SDK headers
     wchar_t exePath[MAX_PATH]{};
@@ -97,80 +119,140 @@ bool DynamicEcPortTransport::TryInitPawnIO() {
         searchDirs.push_back(fs::path(progFiles) / L"PawnIO" / L"modules");
     }
 
-    const std::vector<const wchar_t*> moduleNames = (memMap_.portType == EcPortType::Type2_66)
-        ? std::vector<const wchar_t*>{L"LpcACPIEC.bin", L"LpcIO.bin", L"LpcThinkpadEC.bin"}
-        : std::vector<const wchar_t*>{L"LpcThinkpadEC.bin", L"LpcACPIEC.bin", L"LpcIO.bin"};
+    // A module only permits the ports it declares (LpcThinkpadEC: 0x1600..0x161F,
+    // LpcACPIEC: 0x62/0x66), so the module and its port pair must be probed together and the
+    // pair must return live, non-mirrored telemetry before it is trusted.
+    struct ModuleCandidate {
+        const wchar_t* file;
+        uint16_t cmdPort;
+        uint16_t dataPort;
+    };
+    const ModuleCandidate candidates[] = {
+        {L"LpcThinkpadEC.bin", 0x1604, 0x1600},
+        {L"LpcACPIEC.bin", 0x66, 0x62},
+        {L"LpcIO.bin", 0x1604, 0x1600},
+    };
 
-    bool loadedModule = false;
+    const char* readCandidates[] = {"ioctl_pio_read", "ioctl_read_port"};
+    const char* writeCandidates[] = {"ioctl_pio_write", "ioctl_write_port"};
+
+    bool moduleVerified = false;
     std::string loadedModuleName;
-    for (const auto* mName : moduleNames) {
+    for (const auto& candidate : candidates) {
+        std::vector<uint8_t> blob;
+        std::string candidateName;
         for (const auto& dir : searchDirs) {
-            const fs::path modPath = dir / mName;
+            const fs::path modPath = dir / candidate.file;
             std::error_code ec;
             if (!fs::exists(modPath, ec)) continue;
             std::ifstream ifs(modPath, std::ios::binary | std::ios::ate);
             if (!ifs) continue;
             const auto sz = ifs.tellg();
             if (sz <= 0) continue;
-            std::vector<uint8_t> blob(static_cast<size_t>(sz));
+            blob.resize(static_cast<size_t>(sz));
             ifs.seekg(0);
             if (!ifs.read(reinterpret_cast<char*>(blob.data()), sz)) continue;
-            if (loadFn(handle, blob.data(), blob.size()) >= 0) {
-                loadedModule = true;
-                loadedModuleName = modPath.filename().string();
-                break;
-            }
-        }
-        if (loadedModule) break;
-    }
-
-    if (!loadedModule) {
-        EmitDebug("PawnIO opened handle, but no compiled EC module (.bin) could be loaded.");
-        closeFn(handle);
-        FreeLibrary(mod);
-        return false;
-    }
-
-    // Probe PIO read method naming (`ioctl_pio_read` or `ioctl_read_port`)
-    dllHandle_ = mod;
-    pawnHandle_ = handle;
-    pawnOpen_ = openFn;
-    pawnLoad_ = loadFn;
-    pawnExec_ = execFn;
-    pawnClose_ = closeFn;
-
-    const char* readCandidates[] = {"ioctl_pio_read", "ioctl_read_port"};
-    const char* writeCandidates[] = {"ioctl_pio_write", "ioctl_write_port"};
-    bool ioctlVerified = false;
-    for (size_t i = 0; i < 2; ++i) {
-        uint64_t inArgs[2] = {static_cast<uint64_t>(ecCtrlPort_), 1ULL};
-        uint64_t outVal[1] = {0};
-        size_t retSize = 0;
-        if (pawnExec_(pawnHandle_, readCandidates[i], inArgs, 2, outVal, 1, &retSize) >= 0) {
-            pawnReadProc_ = readCandidates[i];
-            pawnWriteProc_ = writeCandidates[i];
-            ioctlVerified = true;
+            candidateName = modPath.filename().string();
             break;
         }
-    }
+        if (blob.empty()) continue;
 
-    if (!ioctlVerified) {
-        EmitDebug("PawnIO module '" + loadedModuleName + "' rejected PIO status probe on EC port.");
-        pawnClose_(pawnHandle_);
+        // A rejected module must not poison the next candidate, so each gets its own executor.
+        void* candidateHandle = nullptr;
+        if (openFn(&candidateHandle) < 0 || !candidateHandle) {
+            EmitDebug("pawnio_open failed while probing " + candidateName + ".");
+            continue;
+        }
+        if (loadFn(candidateHandle, blob.data(), blob.size()) < 0) {
+            EmitDebug("PawnIO module " + candidateName + " was rejected by the driver.");
+            closeFn(candidateHandle);
+            continue;
+        }
+
+        ecCtrlPort_ = candidate.cmdPort;
+        ecDataPort_ = candidate.dataPort;
+
+        bool ioctlVerified = false;
+        for (size_t i = 0; i < 2 && !ioctlVerified; ++i) {
+            // Current modules declare ioctl_pio_read(port); older builds take (port, width).
+            for (size_t inCount = 1; inCount <= 2 && !ioctlVerified; ++inCount) {
+                uint64_t inArgs[2] = {static_cast<uint64_t>(ecCtrlPort_), 1ULL};
+                uint64_t outVal[1] = {0xFF};
+                size_t retSize = 0;
+                if (execFn(candidateHandle, readCandidates[i], inArgs, inCount, outVal, 1, &retSize) >= 0) {
+                    pawnReadProc_ = readCandidates[i];
+                    pawnWriteProc_ = writeCandidates[i];
+                    pawnReadInCount_ = inCount;
+                    pawnWriteInCount_ = inCount + 1;
+                    ioctlVerified = true;
+                }
+            }
+        }
+        if (!ioctlVerified) {
+            EmitDebug("PawnIO module " + candidateName + " exposes no PIO read ioctl.");
+            closeFn(candidateHandle);
+            continue;
+        }
+
+        // Wire the runtime pointers so the live probe below can use ReadByteFromEC.
+        dllHandle_ = mod;
+        pawnHandle_ = candidateHandle;
+        pawnOpen_ = openFn;
+        pawnLoad_ = loadFn;
+        pawnExec_ = execFn;
+        pawnClose_ = closeFn;
+        driverKind_ = PortDriverKind::PawnIO;
+        available_ = true;
+
+        uint8_t probeCtrl = 0, probeTemp = 0, probeTacho = 0;
+        const bool readable = ReadByteFromEC(memMap_.fanCtrlReg, probeCtrl) &&
+                              ReadByteFromEC(memMap_.tempBank0Start, probeTemp) &&
+                              ReadByteFromEC(memMap_.fanSpeedLowReg, probeTacho);
+        // A live EC answers different registers with different bytes; a dead or mirrored
+        // window repeats one byte for every offset.
+        if (readable && !(probeCtrl == probeTemp && probeTemp == probeTacho)) {
+            moduleVerified = true;
+            loadedModuleName = candidateName;
+            char okBuf[192];
+            std::snprintf(okBuf, sizeof(okBuf),
+                          "EC port pair 0x%04X/0x%04X live (fanCtrl=0x%02X, temp=0x%02X, tacho=0x%02X).",
+                          ecCtrlPort_, ecDataPort_, probeCtrl, probeTemp, probeTacho);
+            EmitDebug(okBuf);
+            break;
+        }
+
+        char failBuf[192];
+        std::snprintf(failBuf, sizeof(failBuf),
+                      "EC port pair 0x%04X/0x%04X gave no live telemetry (fanCtrl=0x%02X, temp=0x%02X, tacho=0x%02X).",
+                      ecCtrlPort_, ecDataPort_, probeCtrl, probeTemp, probeTacho);
+        EmitDebug(failBuf);
+        available_ = false;
+        driverKind_ = PortDriverKind::None;
         pawnHandle_ = nullptr;
         pawnOpen_ = nullptr;
         pawnLoad_ = nullptr;
         pawnExec_ = nullptr;
         pawnClose_ = nullptr;
-        FreeLibrary(mod);
         dllHandle_ = nullptr;
+        closeFn(candidateHandle);
+    }
+
+    if (!moduleVerified) {
+        EmitDebug("PawnIO opened, but no EC module/port pair produced live telemetry.");
+        FreeLibrary(mod);
         return false;
     }
 
-    driverKind_ = PortDriverKind::PawnIO;
-    available_ = true;
-    backendName_ = "Direct EC (PawnIO · " + loadedModuleName + ")";
-    EmitDebug("Initialized PawnIO runtime bind using module " + loadedModuleName + " (" + memMap_.mapLabel + ").");
+    if (!ecMutex_) {
+        ecMutex_ = CreateMutexW(nullptr, FALSE, L"Global\\Access_EC");
+    }
+
+    char backend[192];
+    std::snprintf(backend, sizeof(backend), "Direct EC (PawnIO · %s @ 0x%04X/0x%04X)",
+                  loadedModuleName.c_str(), ecCtrlPort_, ecDataPort_);
+    backendName_ = backend;
+    EmitDebug("Initialized PawnIO runtime bind using module " + loadedModuleName +
+              " on port pair 0x" + std::to_string(ecCtrlPort_) + "/0x" + std::to_string(ecDataPort_));
     return true;
 #else
     return false;
@@ -249,6 +331,10 @@ void DynamicEcPortTransport::Shutdown() {
         closeDriverFn_();
         closeDriverFn_ = nullptr;
     }
+    if (ecMutex_) {
+        CloseHandle(static_cast<HANDLE>(ecMutex_));
+        ecMutex_ = nullptr;
+    }
     if (dllHandle_) {
         FreeLibrary(static_cast<HMODULE>(dllHandle_));
         dllHandle_ = nullptr;
@@ -270,7 +356,7 @@ uint8_t DynamicEcPortTransport::ReadPortByte(uint16_t port) {
         uint64_t inArgs[2] = {static_cast<uint64_t>(port), 1ULL};
         uint64_t outVal[1] = {0xFF};
         size_t retSize = 0;
-        if (pawnExec_(pawnHandle_, pawnReadProc_.c_str(), inArgs, 2, outVal, 1, &retSize) >= 0) {
+        if (pawnExec_(pawnHandle_, pawnReadProc_.c_str(), inArgs, pawnReadInCount_, outVal, 1, &retSize) >= 0) {
             return static_cast<uint8_t>(outVal[0] & 0xFF);
         }
         return 0xFF;
@@ -289,7 +375,7 @@ void DynamicEcPortTransport::WritePortByte(uint16_t port, uint8_t val) {
     if (driverKind_ == PortDriverKind::PawnIO && pawnExec_ && pawnHandle_) {
         uint64_t inArgs[3] = {static_cast<uint64_t>(port), 1ULL, static_cast<uint64_t>(val)};
         size_t retSize = 0;
-        pawnExec_(pawnHandle_, pawnWriteProc_.c_str(), inArgs, 3, nullptr, 0, &retSize);
+        pawnExec_(pawnHandle_, pawnWriteProc_.c_str(), inArgs, pawnWriteInCount_, nullptr, 0, &retSize);
         return;
     }
     if (driverKind_ == PortDriverKind::TVicPort && writePortFn_) {
@@ -320,6 +406,9 @@ bool DynamicEcPortTransport::WaitForFlags(uint16_t port, uint8_t flags, bool ono
 
 bool DynamicEcPortTransport::ReadByteFromEC(int offset, uint8_t& outData) {
     if (!available_) return false;
+#ifdef _WIN32
+    EcMutexGuard ecGuard(ecMutex_);
+#endif
 
     if (!WaitForFlags(ecCtrlPort_, kEcFlagIbf | kEcFlagObf, false, 1000)) {
         // Automatic Type1 <-> Type2 EC port failover for 2020-2026 X1/T/P platforms
@@ -342,12 +431,26 @@ bool DynamicEcPortTransport::ReadByteFromEC(int offset, uint8_t& outData) {
     WritePortByte(ecDataPort_, static_cast<uint8_t>(offset));
     if (!WaitForFlags(ecCtrlPort_, kEcFlagIbf, false, 1000)) return false;
 
+    // The EC puts the register value in its output buffer; without waiting for OBF the data
+    // port returns the address byte just written (observed on ThinkPad T14 Gen 1). Some EC
+    // firmwares never raise OBF on this window, so fall through and read anyway on timeout.
+    WaitForFlags(ecCtrlPort_, kEcFlagObf, true, 250);
+
     outData = ReadPortByte(ecDataPort_);
+    if (debugSink_) {
+        char trace[128];
+        std::snprintf(trace, sizeof(trace), "EC read offset 0x%02X -> 0x%02X (status 0x%02X)",
+                      offset, outData, ReadPortByte(ecCtrlPort_));
+        EmitDebug(trace);
+    }
     return true;
 }
 
 bool DynamicEcPortTransport::WriteByteToEC(int offset, uint8_t data) {
     if (!available_) return false;
+#ifdef _WIN32
+    EcMutexGuard ecGuard(ecMutex_);
+#endif
 
     if (!WaitForFlags(ecCtrlPort_, kEcFlagIbf | kEcFlagObf, false, 1000)) return false;
 

@@ -218,23 +218,20 @@ bool WinAcpiWmiTransport::ReadTelemetry(EcRawState& outState) {
         enumerator->Release();
     }
 
-    // Fallback baseline if ACPI thermal zone access requires elevation or returns 0 zones
+    // Never fabricate telemetry: with no ACPI thermal zone (typically because
+    // MSAcpi_ThermalZoneTemperature requires elevation) the read is reported invalid so the
+    // engine's MaxReadErrors fail-safe hands the fan back to BIOS 0x80 control.
     if (zoneIdx == 0) {
-        outState.rawSensors[0] = 46;
-        maxZoneC = 46;
+        outState.valid = false;
+        return false;
     }
 
-    // Estimate RPM telemetry when direct EC port access is unavailable under HVCI
-    if (requestedFan1Ctrl_ == 0x80) {
-        outState.fan1Rpm = (maxZoneC > 52) ? (1800 + (maxZoneC - 52) * 55) : 0;
-    } else if (requestedFan1Ctrl_ == 0) {
-        outState.fan1Rpm = 0;
-    } else if (requestedFan1Ctrl_ == 64) {
-        outState.fan1Rpm = profile_.maxSafeRpm1;
-    } else {
-        outState.fan1Rpm = profile_.maxSafeRpm1 * std::min<int>(requestedFan1Ctrl_, 7) / 7;
-    }
-    outState.fan2Rpm = (profile_.fanCount >= 2) ? outState.fan1Rpm : 0;
+    // WMI/ACPI has no tachometer: RPM is unknown, not zero, so the engine must not raise a
+    // false fan-stall alarm for this tier.
+    outState.fan1Rpm = 0;
+    outState.fan2Rpm = 0;
+    outState.rpmValid = false;
+    (void)maxZoneC;
     outState.valid = true;
     return true;
 #else

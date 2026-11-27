@@ -772,6 +772,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR cmdLine, int) {
     app.taskbarCreatedMsg = RegisterWindowMessageW(L"TaskbarCreated");
     app.msgHostHwnd = CreateWindowExW(0, hostWc.lpszClassName, L"TPFanCtrl3Host", 0,
                                       0, 0, 0, 0, HWND_MESSAGE, nullptr, hInstance, &app);
+    if (app.msgHostHwnd) {
+        EmitDebugTrace(&app.logger, "Host message-only window ready (tray, hotkeys, lid & power events).");
+    } else {
+        EmitDebugTrace(&app.logger, "Host message-only window creation FAILED, GetLastError=" +
+                                        std::to_string(GetLastError()) +
+                                        " - tray/hotkey/lid/power handling unavailable.");
+    }
     app.lidNotify = RegisterPowerSettingNotification(app.msgHostHwnd, &kGuidLidSwitchStateChange, DEVICE_NOTIFY_WINDOW_HANDLE);
 
     if (app.config.hotkeys) {

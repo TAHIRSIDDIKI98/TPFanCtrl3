@@ -20,6 +20,9 @@
 #pragma comment(lib, "dwmapi.lib")
 #endif
 
+// d2d1.h declares ID2D1RenderTarget::DrawText, which winuser.h's DrawText macro renames to
+// DrawTextW while UNICODE is defined (always the case for this project), so call it as such.
+
 namespace tpfan {
 
 ModernConsoleWindow::~ModernConsoleWindow() {
@@ -144,8 +147,10 @@ bool ModernConsoleWindow::Create(HINSTANCE hInstance, WindowCallbacks callbacks,
         }
         const int targetW = std::min<int>(wa.right - wa.left, MulDiv(1300, static_cast<int>(dpi), 96));
         const int targetH = std::min<int>(wa.bottom - wa.top, MulDiv(830, static_cast<int>(dpi), 96));
-        const int posX = wa.left + std::max(0, ((wa.right - wa.left) - targetW) / 2);
-        const int posY = wa.top + std::max(0, ((wa.bottom - wa.top) - targetH) / 2);
+        const int posX = static_cast<int>(wa.left) +
+                         std::max(0, (static_cast<int>(wa.right - wa.left) - targetW) / 2);
+        const int posY = static_cast<int>(wa.top) +
+                         std::max(0, (static_cast<int>(wa.bottom - wa.top) - targetH) / 2);
         SetWindowPos(hwnd_, nullptr, posX, posY, targetW, targetH, SWP_NOZORDER | SWP_NOACTIVATE);
     }
 
@@ -794,7 +799,7 @@ void ModernConsoleWindow::Render() {
     drawButton({mx + 130.0f, 11.0f, mx + 198.0f, 41.0f}, L"Smart 2",
                snap_.currentMode == FanMode::Smart && snap_.smartProfileIndex == 1, false, "smart", 1);
     drawButton({mx + 202.0f, 11.0f, mx + 268.0f, 41.0f}, L"Manual",
-               snap_.currentMode == FanMode::Manual, false, "mode", 3, "", brYellow_);
+               snap_.currentMode == FanMode::Manual, false, "mode", 3, 0, "", brYellow_);
 
     drawButton({W - 432.0f, 11.0f, W - 340.0f, 41.0f},
                cfg_.autoPowerSwitch ? (snap_.onAcPower ? L"AC Auto" : L"BAT Auto") : L"AC/BAT Off",

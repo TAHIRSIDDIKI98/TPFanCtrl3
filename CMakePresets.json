@@ -4,22 +4,18 @@
     {
       "name": "x64-release",
       "displayName": "Windows x64 Release (Self-Contained)",
-      "generator": "Visual Studio 17 2022",
+      "generator": "Visual Studio 18 2026",
       "architecture": "x64",
       "binaryDir": "${sourceDir}/build/x64",
-      "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Release"
-      }
+      "cacheVariables": {}
     },
     {
       "name": "arm64-release",
       "displayName": "Windows ARM64 Release (Snapdragon X)",
-      "generator": "Visual Studio 17 2022",
+      "generator": "Visual Studio 18 2026",
       "architecture": "ARM64",
       "binaryDir": "${sourceDir}/build/arm64",
-      "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Release"
-      }
+      "cacheVariables": {}
     }
   ],
   "buildPresets": [

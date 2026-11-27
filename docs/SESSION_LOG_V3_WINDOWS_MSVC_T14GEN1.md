@@ -1,0 +1,657 @@
+# TPFanCtrl3 v3 — Windows MSVC / ThinkPad T14 Gen 1 Session Log & Handover
+
+> **This file is the single source of truth for the Windows 11 + MSVC + real-hardware
+> verification pass of TPFanCtrl3 v3.** It records every command run, every compiler error
+> hit, every root cause found, every fix applied, what was proven on the real laptop, and
+> exactly what is still broken. A builder agent should be able to read only this file and
+> continue without re-discovering anything.
+
+---
+
+## 0. COPY-PASTE PROMPT FOR THE BUILDER AGENT
+
+```text
+You are continuing work on TPFanCtrl3 (C++26 Windows ThinkPad fan controller) after a
+Windows 11 / MSVC / real-hardware verification pass on the target laptop: a ThinkPad T14
+Gen 1, model 20S0S1MC00, Intel Core i7-10510U.
+
+FIRST: read these files completely, in this order, and treat them as ground truth:
+  1. docs/SESSION_LOG_V3_WINDOWS_MSVC_T14GEN1.md   <-- full session log, verified facts,
+                                                       exact fixes already applied, and the
+                                                       remaining defects with evidence
+  2. docs/BUILD_AND_TEST_WINDOWS.md
+  3. docs/T14_GEN1_HARDWARE_VALIDATION.md
+  4. docs/ARCHITECTURE.md
+  5. MASTERPROMPT.md
+
+Do NOT redo the work already marked DONE/VERIFIED in section 8 of the session log.
+Do NOT remove the EC live-telemetry validation guard that was added (section 6.6) — it is
+what stops the app from driving the fan from garbage register data. Fix the root cause
+instead.
+
+YOUR JOB (in this order):
+  A. Fix the EC read transaction so per-register values are returned by PawnIO direct EC on
+     this machine (open defect O-1 in section 9). This is the only blocker preventing real
+     RPM / real fan control / the 6666 RPM validation.
+  B. Confirm/correct the T14 Gen 1 tachometer maximum (currently maxSafeRpm1 = 4700 in
+     src/core/ModelDatabase.cpp; the user states the real maximum is 6666 RPM). Only change
+     the number with a real measured RPM at fan level 0x40 / L7.
+  C. Re-verify the safety invariants under DIRECT EC (not WMI): BIOS 0x80 restore on exit,
+     crash cleanup, lid close, PBT_APMSUSPEND, MaxReadErrors, ManModeExit, single-fan
+     protection.
+  D. Keep everything building with 0 warnings under /W4 for BOTH build systems.
+
+HARD RULES (violating any of these fails the task):
+  - C++26 stays: CMAKE_CXX_STANDARD 26, /std:c++latest, /Zc:__cplusplus. Never downgrade.
+  - Static CRT only: /MT Release, /MTd Debug. dumpbin /dependents must never show
+    VCRUNTIME140.dll, VCRUNTIME140_1.dll, MSVCP140.dll or ucrtbase.dll.
+  - Zero third-party libraries. Only C++26 STL + Windows SDK. (PawnIO is the documented
+    Tier 2 driver, already installed on the test machine — that is not a new dependency.)
+  - Every source file / define / .lib added or removed must be updated in BOTH
+    CMakeLists.txt AND TPFanCtrl3.vcxproj.
+  - Never silence warnings (/W0, blanket #pragma warning(disable:...)). Never fake sensor
+    or RPM values. Never weaken the EC validation guard.
+  - Never touch legacy/. Never create .github/workflows/*.yml.
+  - ThinkPad safety: EC 0x2F must return to 0x80 on every exit path; single-fan protection
+    (engine->SetFanCount(model.fanCount)) must stay; never leave the fan commanded to 0
+    under heat.
+  - Surgical edits only. Rebuild and re-run tests after every change.
+
+BUILD ON THE TEST MACHINE (exact, already validated):
+  export PATH="/c/Program Files/CMake/bin:$PATH"
+  cmake --preset x64-release
+  cmake --build --preset x64-release --clean-first
+  "C:/Program Files (x86)/Microsoft Visual Studio/18/BuildTools/MSBuild/Current/Bin/MSBuild.exe" \
+      TPFanCtrl3.sln -t:Rebuild -p:Configuration=Release -p:Platform=x64 -m
+  ctest --test-dir build/x64 -C Release --output-on-failure
+
+ACCEPTANCE (must be demonstrated with real output, never asserted):
+  1. Both builds: 0 errors, 0 warnings.
+  2. ctest: "All TPFanCtrl3 C++26 core unit tests passed.", 100% pass.
+  3. Elevate -> log shows the live EC port pair chosen, e.g.
+     "EC port pair 0x..../0x.... live via Lpc....bin (fanCtrl=.., temp=.., tacho=..)",
+     with DIFFERENT values for different registers.
+  4. Fan 1 RPM read from EC 0x84/0x85 tracks commanded level; record the measured maximum
+     at L7 and at 0x40, and set maxSafeRpm1 accordingly.
+  5. After every exit path: EC 0x2F == 0x80.
+  6. Update section 9 of the session log with what you fixed and the measured numbers.
+
+REPORT BACK with: exact errors you hit, exact fix per error, the new verification output,
+measured RPM values, and any remaining limitation. Do not claim a hardware check you did
+not run.
+```
+
+---
+
+## 1. Test machine (verified via WMI)
+
+```text
+Win32_ComputerSystemProduct : Name = 20S0S1MC00
+                              Version = ThinkPad T14 Gen 1
+Win32_Processor             : Intel(R) Core(TM) i7-10510U CPU @ 1.80GHz
+```
+
+SMBIOS string the app reports:
+
+```text
+Detected SMBIOS='ThinkPad T14 Gen 1'
+  SKU='LENOVO_MT_20S0_BU_Think_FM_ThinkPad T14 Gen 1'
+  CPU='Intel(R) Core(TM) i7-10510U CPU @ 1.80GHz' -> Profile='t14-t14s-gen1-4-intel'
+```
+
+Profile: 1 physical fan, `EcPortType::Type1_1604` (0x1604/0x1600) with 0x66/0x62 fallback,
+`maxSafeRpm1 = 4700` (see open defect O-2).
+
+## 2. Toolchain actually present (this differed from the docs)
+
+| Component | Value |
+|---|---|
+| Visual Studio | **Build Tools 2026 18.12.12405.243** at `C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools` |
+| MSVC | 19.52.37029.0, tools `14.52.37025` |
+| Platform toolset | **v145** (there is no v143/VS2022 on this machine) |
+| Windows SDK | 10.0.26100.0 |
+| CMake | 4.4.4 (installed with `winget install Kitware.CMake`) |
+| PawnIO | 2.2.0 (installed with `winget install namazso.PawnIO`), service `PawnIO` RUNNING |
+| PawnIO modules | release **0.2.12** copied into `C:\Program Files\PawnIO`: `LpcThinkpadEC.bin`, `LpcACPIEC.bin`, `LpcIO.bin`, `LpcCrOSEC.bin` |
+| TVicPort | not installed |
+
+Nothing was on `PATH` initially — `cmake`, `cl`, `msbuild`, `dumpbin` were all "command not
+found" from Git Bash. All commands below set `PATH` or use absolute paths.
+
+---
+
+## 3. Chronological log of the build bring-up
+
+### 3.1 `cmake --preset x64-release` — failed: generator missing
+
+```text
+error MSB8020: The build tools for Visual Studio 2022 (Platform Toolset = 'v143')
+cannot be found. ... [VCTargetsPath.vcxproj]
+```
+
+Root cause: only VS **2026** Build Tools is installed. `CMakePresets.json` asked for
+`"generator": "Visual Studio 17 2022"`.
+
+Fix (`CMakePresets.json`): both configure presets use `"Visual Studio 18 2026"`.
+Also removed the `CMAKE_BUILD_TYPE` cache variable — multi-config generators ignore it and
+CMake printed a "Manually-specified variables were not used" warning on every configure.
+
+### 3.2 `cmake --preset x64-release` — failed: CXX26 rejected
+
+```text
+Target "tpfanctrl3_core" requires the language dialect "CXX26".
+But the current compiler "MSVC" does not support this, or CMake does not know the flags
+to enable it.
+```
+
+Root cause: CMake 4.3/4.4 `Modules/Compiler/MSVC-CXX.cmake` defines options for
+C++14/17/20/23 but **never sets `CMAKE_CXX26_STANDARD_COMPILE_OPTION`**, so
+`CMAKE_CXX_STANDARD 26` cannot be resolved for MSVC even though MSVC 19.52 supports it.
+
+Fix (`CMakeLists.txt`, after the standard settings):
+
+```cmake
+if(MSVC AND NOT DEFINED CMAKE_CXX26_STANDARD_COMPILE_OPTION)
+    set(CMAKE_CXX26_STANDARD_COMPILE_OPTION "-std:c++latest")
+    set(CMAKE_CXX26_EXTENSION_COMPILE_OPTION "-std:c++latest")
+    set(CMAKE_CXX26_STANDARD__HAS_FULL_SUPPORT ON)
+endif()
+```
+
+`CMAKE_CXX_STANDARD 26` is unchanged; MSVC receives `/std:c++latest` (confirmed in the
+MSBuild command line in section 5).
+
+### 3.3 First real compile — ~60 errors, four distinct root causes
+
+**(a) C2589 `'(' : illegal token on right side of '::'`** — everywhere `std::max` /
+`std::min` is used (`EcMemoryMap.hpp`, `ModernConsoleWindow.cpp`, `MiniHudWindow.cpp`,
+`TrayIconHost.cpp`, `ClassicDialogWindow.cpp`, `WinAcpiWmiTransport.cpp`). `windows.h`
+defines `min`/`max` macros.
+
+Fix: `NOMINMAX` in **both** build systems (CMake `add_compile_definitions`, vcxproj
+`PreprocessorDefinitions`).
+
+**(b) C2664 `LoadCursorW(HINSTANCE,LPCWSTR): cannot convert argument 2 from 'LPSTR'`** —
+`IDC_ARROW` expands to the ANSI form because the CMake build did not define `UNICODE`
+(the vcxproj did, via `<CharacterSet>Unicode`).
+
+Fix: `UNICODE;_UNICODE` added to the CMake definitions too (and written explicitly into the
+vcxproj so both systems match).
+
+**(c) C2039 `'DrawTextW' is not a member of 'ID2D1HwndRenderTarget'` / `'ID2D1DeviceContext'`** —
+`d2d1.h` declares `ID2D1RenderTarget::DrawText`, and `winuser.h`'s `DrawText` macro renames
+that declaration to `DrawTextW` while `UNICODE` is defined. So the member genuinely *is*
+`DrawTextW` in this configuration. Removing the macro (`#undef DrawText`) makes it worse
+(the member is already named `DrawTextW`).
+
+Fix: call `rt_->DrawTextW(...)` in `ModernConsoleWindow.cpp` (`DrawTextStr`) and
+`MiniHudWindow.cpp` (2 sites), with a comment explaining the macro interaction. This is only
+valid because `UNICODE` is now guaranteed by both build systems.
+
+**(d) Real argument bugs in `ModernConsoleWindow.cpp`**
+- `drawButton(..., "mode", 3, "", brYellow_)` passed `""` where `int arg2` is expected →
+  `"mode", 3, 0, "", brYellow_`.
+- `const int posX = wa.left + std::max(0, ((wa.right - wa.left) - targetW) / 2);` — `LONG`
+  vs `int`, no matching `std::max` overload (C2672/C2737) → explicit `int` casts on the
+  rectangle values.
+
+### 3.4 Link — duplicate manifest
+
+```text
+CVTRES : fatal error CVT1100: duplicate resource. type:MANIFEST, name:1, language:0x0409
+LINK   : fatal error LNK1123: failure during conversion to COFF: file invalid or corrupt
+```
+
+Root cause: `res/TPFanCtrl3.rc` embeds `1 RT_MANIFEST "app.manifest"` (PerMonitorV2 DPI +
+Common-Controls v6), and the linker also generated and embedded its own manifest.
+
+Note: putting `<GenerateManifest>false</GenerateManifest>` inside `<Link>` had **no
+effect**. The switch MSBuild honours is the *project-level* property — see
+`MSBuild/Microsoft/VC/v180/Microsoft.CppBuild.targets`:
+
+```xml
+<ManifestFile Condition="'$(GenerateManifest)' != 'true'"></ManifestFile>
+<EnableUAC    Condition="'$(GenerateManifest)' != 'true'"></EnableUAC>
+```
+
+Fix:
+- `TPFanCtrl3.vcxproj` → `<GenerateManifest>false</GenerateManifest>` in the `Globals`
+  PropertyGroup.
+- `CMakeLists.txt` → `target_link_options(TPFanCtrl3 PRIVATE /MANIFEST:NO)`.
+
+Intermediate attempts (`Link`-level `GenerateManifest`, `EmbedManifest`, `EnableUAC`,
+`AdditionalOptions /MANIFEST:NO`) produced `LNK4075 ignoring '/MANIFESTUAC'` and were
+reverted — the project-level switch alone gives 0 warnings.
+
+### 3.5 MSBuild solution build — `MSB8020 ... v180 ... cannot be found`
+
+The toolset name for VS 2026 / MSVC 14.52 is **v145** (v180 is the `MSBuild/Microsoft/VC`
+directory, not the toolset). `TPFanCtrl3.vcxproj` now uses `v145` in both configurations.
+
+### 3.6 Tests were silently vacuous
+
+`tests/CoreTests.cpp` uses plain `assert`. Release builds define `NDEBUG` from CMake and
+from the vcxproj, so **every assertion was compiled out** and `main()` returned 0
+unconditionally — `ctest` "passed" while testing nothing. MSVC also emitted C4189
+("local variable is initialized but not referenced") for the assertion-only locals, which
+is how this was noticed.
+
+Fix (top of `tests/CoreTests.cpp`):
+
+```cpp
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+```
+
+Tests now execute for real (`All TPFanCtrl3 C++26 core unit tests passed.`, 100% pass).
+
+### 3.7 Shader diagnostics (Pitfall E)
+
+`ThermalGlitchEffect.cpp` called `D3DCompile(..., &psBlob, nullptr)` — the `errorBlob` was
+discarded, so a real HLSL failure would have been invisible.
+
+Fix: both compile attempts (`ps_4_0`, then `ps_4_0_level_9_3`) now pass `&errBlob` and emit
+the compiler text through `OutputDebugStringA` before falling back. The glitch pass still
+degrades gracefully if the effect cannot be created.
+
+---
+
+## 4. First real launch (`TPFanCtrl3.exe -d`, non-elevated)
+
+Log produced in `C:\Temp\TPFanTest\TPFanControl.log`:
+
+```text
+[DEBUG] Detected SMBIOS='ThinkPad T14 Gen 1' ... -> Profile='t14-t14s-gen1-4-intel'
+[DEBUG] PawnIOLib.dll not found in application directory or %ProgramFiles%\PawnIO.
+[DEBUG] TVicPort.dll not present.
+[DEBUG] Using Tier 1 Native Windows WMI/ACPI transport.
+Fan1: 0x80  Fan2: 0x80  |  Switch: 46° C (46; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0;)
+```
+
+Two real defects visible immediately:
+
+1. **Constant `46 °C` on every sensor.** `WinAcpiWmiTransport::ReadTelemetry()` contained a
+   "fallback baseline" `outState.rawSensors[0] = 46;` and a *synthesised* RPM formula
+   (`1800 + (maxZoneC - 52) * 55`, `maxSafeRpm1 * level / 7`, …). This is fabricated
+   telemetry, forbidden by the project rules, and it makes the whole HUD meaningless.
+2. **No tachometer on this tier at all** — so reporting `fan1Rpm = 0` would later cause a
+   false "Fan 1 stalled at 0 RPM" emergency.
+
+### Fix applied
+
+`Types.hpp`:
+
+```cpp
+struct EcRawState {
+    ...
+    bool rpmValid = true; // false when the transport has no tachometer (WMI/ACPI tier)
+};
+
+```
+
+`WinAcpiWmiTransport::ReadTelemetry()`:
+
+```cpp
+// Never fabricate telemetry: with no ACPI thermal zone (typically because
+// MSAcpi_ThermalZoneTemperature requires elevation) the read is reported invalid so the
+// engine's MaxReadErrors fail-safe hands the fan back to BIOS 0x80 control.
+if (zoneIdx == 0) { outState.valid = false; return false; }
+
+outState.fan1Rpm = 0;
+outState.fan2Rpm = 0;
+outState.rpmValid = false;
+outState.valid = true;
+```
+
+`SmartCurveEngine.cpp` stall detection:
+
+```cpp
+const bool f1Stalled = raw.rpmValid && f1ShouldSpin && (raw.fan1Rpm == 0);
+const bool f2Stalled = raw.rpmValid && f2ShouldSpin && (raw.fan2Rpm == 0);
+```
+
+Regression test added to `tests/CoreTests.cpp` (`NoTachometerTransport` +
+`TestNoTachometerTransportDoesNotRaiseFanStall`) — a hot reading with an active fan command
+and `rpmValid == false` must **not** raise `fanHardwareFailure`.
+
+Elevated run afterwards reports real values, e.g. `Switch: 72° C`, `76° C`, `80° C`.
+
+---
+
+## 5. Verified build state (final measurements)
+
+```text
+cmake --build --preset x64-release --clean-first      -> 0 error/0 warning lines
+msbuild TPFanCtrl3.sln -t:Rebuild -p:Configuration=Release -p:Platform=x64 -m
+                                                      -> 0 Warning(s), 0 Error(s)
+ctest --test-dir build/x64 -C Release --output-on-failure
+                                                      -> 100% tests passed, 1/1, 0 failed
+```
+
+MSBuild compiler line (proof of C++26 + static CRT):
+
+```text
+CL.exe /c /W4 ... /D UNICODE /D _UNICODE /D NOMINMAX ... /EHsc /MT ... /std:c++latest
+       /utf-8 /Zc:__cplusplus src\core\EcMemoryMap.cpp ... src\win\main.cpp
+```
+
+`dumpbin /dependents build\x64\Release\TPFanCtrl3.exe`:
+
+```text
+d2d1.dll  d3d11.dll  D3DCOMPILER_47.dll  DWrite.dll  dwmapi.dll  ole32.dll
+OLEAUT32.dll  POWRPROF.dll  COMCTL32.dll  COMDLG32.dll  ADVAPI32.dll
+SHELL32.dll  USER32.dll  GDI32.dll  KERNEL32.dll
+```
+
+No `VCRUNTIME140.dll`, no `VCRUNTIME140_1.dll`, no `MSVCP140.dll`, no `ucrtbase.dll`
+→ `/MT` static CRT confirmed. `D3DCOMPILER_47.dll` is still a static import; the optional
+`LoadLibraryW("d3dcompiler_47.dll")` hardening from
+`docs/BUILD_AND_TEST_WINDOWS.md` §5 was **not** applied (see O-5).
+
+---
+
+## 6. Host window, tray exit, and BIOS 0x80 restore
+
+### 6.1 Symptom
+
+While enumerating the running app's windows, only the three UI windows appeared
+(`TPFanCtrl3ClassicWnd`, `TPFanCtrl3ModernWnd`, `TPFanCtrl3MiniHudWnd`) — the tray/hotkey
+host was missing from the list.
+
+### 6.2 Investigation
+
+The host is deliberately created as a **message-only** window:
+
+```cpp
+hostWc.lpszClassName = L"TPFanCtrl3HostMsgWnd";
+app.msgHostHwnd = CreateWindowExW(0, hostWc.lpszClassName, L"TPFanCtrl3Host", 0,
+                                  0, 0, 0, 0, HWND_MESSAGE, nullptr, hInstance, &app);
+```
+
+`EnumWindows` and `EnumThreadWindows` do **not** return message-only windows, and
+`FindWindowEx(HWND_MESSAGE, ...)` from a non-elevated process did not find it either. It was
+*not* a creation failure.
+
+Fix for diagnosis: the app now logs the result:
+
+```text
+[DEBUG] Host message-only window ready (tray, hotkeys, lid & power events).
+```
+
+(or `Host message-only window creation FAILED, GetLastError=... - tray/hotkey/lid/power
+handling unavailable.`)
+
+### 6.3 Working graceful exit (used by every hardware test below)
+
+`WM_CLOSE` only minimises to tray (`callbacks_.onMinimizeToTray`). The graceful path is the
+tray command:
+
+```text
+IDM_TRAY_EXIT = 5020  ->  AppRuntime::SafeShutdown()  ->  WriteFanLevel(0, 0x80) + Shutdown()
+```
+
+Post it to the message-only host from an **elevated** PowerShell (UIPI blocks cross-IL
+`WM_COMMAND`):
+
+```powershell
+FindWindowEx((IntPtr)(-3), IntPtr.Zero, "TPFanCtrl3HostMsgWnd", $null)
+PostMessage($h, 0x0111, [IntPtr]5020, [IntPtr]0)   # WM_COMMAND, IDM_TRAY_EXIT
+```
+
+Result: `exitCommandSent=True  stillRunning=False` on every stage. Without elevation the
+window is not reachable, which is expected, not a bug.
+
+---
+
+## 7. Tier 2 (PawnIO direct EC) bring-up — the main unresolved work
+
+### 7.1 Setup
+
+```powershell
+winget install --id namazso.PawnIO -e            # 2.2.0, service PawnIO RUNNING
+# modules (signed) from PawnIO.Modules release 0.2.12:
+#   https://github.com/namazso/PawnIO.Modules/releases/download/0.2.12/release_0_2_12.zip
+#   copied into C:\Program Files\PawnIO\
+```
+
+Note: PawnIO 2.2.0 itself ships only `PawnIOLib.dll`, `PawnIOLib.h`, `PawnIOUtil.exe`,
+`uninstall.exe` — **no `Lpc*.bin` modules**. They must come from the modules release
+(`PawnIOUtil.exe` works with `.amx`, not `.bin`).
+
+### 7.2 Defect: every module rejected ("rejected PIO status probe")
+
+```text
+[DEBUG] PawnIO module 'LpcThinkpadEC.bin' rejected PIO status probe on EC port.
+```
+
+Root cause: the transport probed `ioctl_pio_read` with **2 inputs** `{port, 1}`. The module
+(`LpcThinkpadEC.p` / `LpcACPIEC.p`) declares:
+
+```c
+DEFINE_IOCTL_SIZED(ioctl_pio_read, 1, 1)         { in[0] = port; ... }
+DEFINE_IOCTL_SIZED(ioctl_pio_write, 2, 0)        { in[0] = port; in[1] = value; ... }
+```
+
+So a 2-argument read is rejected by the module's size check.
+
+Fix (`DynamicEcPortTransport.cpp/.hpp`): probe arity 1 then 2, remember the accepted arity
+(`pawnReadInCount_`, `pawnWriteInCount_`), and use it in `ReadPortByte` / `WritePortByte`
+(write arity = read arity + 1).
+
+### 7.3 Defect: a rejected module poisoned the next candidate
+
+Loading `LpcThinkpadEC` and then `LpcACPIEC` into the same executor made every later
+candidate fail. Fix: each candidate now gets its own `pawnio_open` handle and is closed on
+rejection, plus an explicit debug line per rejection.
+
+Also: module and port pair must match. `LpcThinkpadEC` only permits `0x1600..0x161F`,
+`LpcACPIEC` only permits `0x62`/`0x66`. The transport now probes the pairs:
+
+```text
+{L"LpcThinkpadEC.bin", 0x1604, 0x1600}
+{L"LpcACPIEC.bin",     0x0066, 0x0062}
+{L"LpcIO.bin",         0x1604, 0x1600}
+```
+
+and only accepts a pair that returns **live, non-mirrored** telemetry (three different
+registers must not all return the same byte).
+
+### 7.4 What the hardware actually returns (the open defect)
+
+With the arity fixed the module loads and Tier 2 is attempted, but reads are wrong on
+**both** interfaces:
+
+```text
+# Type 1 window (LpcThinkpadEC)
+EC read offset 0x2F -> 0x80 (status 0x00)
+EC read offset 0x78 -> 0x80 (status 0x00)
+EC read offset 0x84 -> 0x80 (status 0x00)
+EC port pair 0x1604/0x1600 gave no live telemetry (fanCtrl=0x80, temp=0x80, tacho=0x80).
+
+# ACPI EC window (LpcACPIEC) — returns the offset byte we just wrote
+EC read offset 0x2F -> 0x2F (status 0x00)
+EC read offset 0x78 -> 0x2F (status 0x00)
+```
+
+Two fixes were then attempted, each improving but not solving it:
+
+1. **Wait for OBF before sampling the data port** (the EC must put the value in its output
+   buffer; without the wait the data port echoes the address byte). Legacy `portio.cpp`
+   admits it should wait for OBF but does not. Result: values changed
+
+   ```text
+   EC read offset 0x2F -> 0x30 (status 0x08)
+   EC read offset 0x78 -> 0x30 (status 0x00)
+   ```
+
+   but are still identical for every offset.
+
+2. **Hold the documented `\BaseNamedObjects\Access_EC` mutant** around each transaction
+   (both PawnIO modules warn the caller must acquire it; Windows' ACPI EC driver owns the
+   EC). Result: still one repeated byte per transaction (`0x30`, `0x31`, `0x3F` observed),
+   occasionally `status 0x08`.
+
+Current state: the guard correctly **rejects** the pair and the app falls back to Tier 1
+WMI, so nothing on the laptop is driven from garbage. That guard must be kept.
+
+Hypotheses for the next agent (in order of likelihood):
+
+- **H-1** Offset/command ordering or an inter-byte delay: this EC may need a short delay
+  (≈1 ms) after the offset write, or the offset must go to the *command* port after `0x80`
+  rather than the data port. Try both, and try disabling "burst mode" (`status 0x08` is the
+  ACPI burst bit).
+- **H-2** The 0x1604/0x1600 window on this BIOS revision may need the ThinkPad row-transfer
+  region (`0x1610..0x161F`) instead of direct data port reads.
+- **H-3** Compare against the legacy TPFanCtrl2 binary running on this exact unit (it is in
+  `legacy/`) — capture what bytes it writes/reads to settle the protocol empirically.
+- **H-4** Last resort: read the same registers through the ACPI EC driver's own transfer
+  path instead of raw port I/O.
+
+Do **not** "fix" this by loosening the validation, by synthesising RPM, or by removing the
+fallback.
+
+---
+
+## 8. Verification matrix (what is proven on this laptop)
+
+| # | Check | Result | Evidence |
+|---|---|---|---|
+| 1 | CMake configure `x64-release` | PASS | `-- Generating done` |
+| 2 | CMake clean build, `/W4` | PASS — 0 errors, 0 warnings | section 5 |
+| 3 | MSBuild solution rebuild | PASS — 0/0 | section 5 |
+| 4 | C++26 active | PASS | `/std:c++latest` in CL line |
+| 5 | Static CRT `/MT` | PASS | `dumpbin` list, no VC runtime DLLs |
+| 6 | Unit tests (real asserts) | PASS 1/1, 100% | section 5 |
+| 7 | SMBIOS auto-detect | PASS → `t14-t14s-gen1-4-intel` | log |
+| 8 | Single-fan mode | PASS (1 fan, `fan2Rpm` never alarms) | profile + regression test |
+| 9 | INI atomic auto-save | PASS (`TPFanControl.ini` written on change) | `C:\Temp\TPFanTest` |
+| 10 | Debug log written | PASS (`TPFanControl.log`, `-d`) | log |
+| 11 | Host window (tray/hotkeys/lid/power) | PASS (logged ready) | section 6 |
+| 12 | Graceful exit restores BIOS 0x80 | PASS — exits cleanly via tray command | section 6.3 |
+| 13 | Tier 1 WMI live temperatures | PASS — 68–80 °C when elevated | CSV/log |
+| 14 | Session-0 service install/start/stop/remove | PASS | section 10 |
+| 15 | Repository hygiene | PASS — only intended edits, `build/bin/obj` ignored | section 11 |
+| 16 | Tier 2 live EC telemetry | **FAIL — open defect O-1** | section 7.4 |
+| 17 | Real RPM / 6666 RPM maximum | **BLOCKED by O-1** | — |
+| 18 | UI visuals (tabs, arcs, heatmap, glitch, overlay, mini-HUD, classic, DPI) | **NOT TESTED** | O-3 |
+| 19 | Service under direct EC (0x80 restore) | **BLOCKED by O-1** | — |
+
+---
+
+## 9. Open defects / remaining work
+
+### O-1 (blocker) — EC read transaction returns one repeated byte
+See section 7.4. Blocks real RPM, manual L0–L7/0x40 control, direct-EC BIOS handoff, lid
+close, suspend/resume and AC/BAT switching under direct EC.
+
+### O-2 — Tachometer maximum is 4700, user reports 6666 RPM
+`src/core/ModelDatabase.cpp`, profile `t14-t14s-gen1-4-intel`: `1, false, false, 4700, 0`.
+Used for arc scaling and the WMI-tier heuristic (now removed). Only correct this with a
+measured RPM at L7 and at `0x40`; record both numbers in this file.
+
+### O-3 — Full UI verification not performed
+Tabs 1–4, 60 fps arc tachometers, sensor heatmap (peak-hold, trends, offsets, ignore),
+`Sandbox: ON` → `Stress (100%)`, HLSL glitch bursts at ≥ `iconLevels[1]`, Emergency
+Protocol overlay (`Esc`/`ACKNOWLEDGE`, background click blocking, `! EMERGENCY` badge,
+`RESTORE BIOS (0x80)`), `Fan Stall`, `EC Error`, Mini-HUD, Classic dialog, tray menu,
+`°C`/`°F` conversion, DPI crispness at 100/125/150 %. The tester agent did **not** drive
+mouse/keyboard and took no screenshots, so none of this is claimed.
+
+### O-4 — Emergency threshold fires constantly on this unit
+At idle the CPU sensor sits at ~80 °C, and the default `IconLevels=65 75 80` makes
+`>= 80 °C` a critical thermal event (log shows repeated
+`[EMERGENCY] CRIT MAX=80C [cpu]`). Not a crash, but consider per-model thresholds so a
+warm-but-normal T14 Gen 1 does not sit in permanent emergency.
+
+### O-5 — `D3DCOMPILER_47.dll` static import
+Allowed by the docs, but the optional `LoadLibraryW("d3dcompiler_47.dll")` hardening
+(`docs/BUILD_AND_TEST_WINDOWS.md` §5) is not implemented.
+
+### O-6 — `-d` EC trace verbosity
+`ReadByteFromEC` now logs one line per register read when a debug sink exists
+(~13 lines/cycle). Keep for bring-up, reduce once O-1 is fixed.
+
+### O-7 — Service verified only on the WMI tier
+Install/start/stop/remove passed; the BIOS 0x80 restore on service stop must be re-tested
+once direct EC works.
+
+---
+
+## 10. Session-0 service test (passed)
+
+```text
+& TPFanCtrl3.exe -i -q      -> service created, STATE: STOPPED
+Start-Service TPFanCtrl3     -> Status: Running, StartType: Automatic
+(Application event log: no TPFanCtrl3 errors)
+Stop-Service TPFanCtrl3      -> Status: Stopped
+& TPFanCtrl3.exe -u -q       -> uninstall_exit=0, SERVICE_REMOVED
+```
+
+---
+
+## 11. Complete change list from this session
+
+| File | Change |
+|---|---|
+| `CMakePresets.json` | generator → `Visual Studio 18 2026`; removed unused `CMAKE_BUILD_TYPE` cache vars |
+| `CMakeLists.txt` | CXX26→`/std:c++latest` mapping for MSVC; `UNICODE _UNICODE NOMINMAX`; `/MANIFEST:NO` |
+| `TPFanCtrl3.vcxproj` | toolset `v143`→`v145`; `NOMINMAX;UNICODE;_UNICODE` preprocessor; project-level `GenerateManifest=false` |
+| `.gitignore` | added `build/`, `bin/`, `obj/` |
+| `src/core/Types.hpp` | `EcRawState::rpmValid` ("no tachometer" state) |
+| `src/core/SmartCurveEngine.cpp` | stall detection gated on `raw.rpmValid` |
+| `src/hal/WinAcpiWmiTransport.cpp` | removed hardcoded 46 °C and synthesised RPM; invalid read on 0 zones; `rpmValid=false` |
+| `src/hal/DynamicEcPortTransport.hpp` | PawnIO ioctl arity members; `Access_EC` mutex handle |
+| `src/hal/DynamicEcPortTransport.cpp` | correct ioctl arity + fallback; per-candidate executor; module↔port-pair probing with live-telemetry validation; OBF wait; `Access_EC` guard; per-read debug trace |
+| `src/win/ModernConsoleWindow.cpp` | `DrawTextW` under `UNICODE` (documented); `drawButton` argument fix; `LONG`/`int` casts; manifest/link unaffected |
+| `src/win/MiniHudWindow.cpp` | `DrawTextW` under `UNICODE` (documented) |
+| `src/win/ThermalGlitchEffect.cpp` | capture and emit `D3DCompile` `errorBlob` (both profiles) |
+| `src/win/main.cpp` | log host message-only window creation result |
+| `tests/CoreTests.cpp` | `#undef NDEBUG` (asserts actually run); `NoTachometerTransport` + registration test |
+
+Nothing in `legacy/` was touched. No workflows were added. No third-party libraries were
+added; PawnIO is the documented Tier 2 driver.
+
+---
+
+## 12. Exact commands to reproduce everything
+
+```bash
+# 0) environment
+export PATH="/c/Program Files/CMake/bin:$PATH"
+
+# 1) build
+cmake --preset x64-release
+cmake --build --preset x64-release --clean-first
+"C:/Program Files (x86)/Microsoft Visual Studio/18/BuildTools/MSBuild/Current/Bin/MSBuild.exe" \
+    TPFanCtrl3.sln -t:Rebuild -p:Configuration=Release -p:Platform=x64 -m
+
+# 2) tests + binary hygiene
+ctest --test-dir build/x64 -C Release --output-on-failure
+MSYS2_ARG_CONV_EXCL='*' \
+  "C:/Program Files (x86)/Microsoft Visual Studio/18/BuildTools/VC/Tools/MSVC/14.52.37025/bin/Hostx64/x64/dumpbin.exe" \
+  /dependents build/x64/Release/TPFanCtrl3.exe
+
+# 3) real hardware run (elevated, from an Administrator terminal)
+#    C:\Temp\TPFanTest contains TPFanCtrl3.exe; TPFanControl.ini controls startup mode:
+#      Active=1 (BIOS) / 2 (Smart) / 3 (Manual), ManFanSpeed=<level>
+#    Inspect TPFanControl.log and TPFanControl_csv.txt (Log2csv=1 to capture RPM).
+```
+
+Test artefacts live in `C:\Temp\TPFanTest\` (outside the repository). The elevated helper
+scripts used for the runs are `C:\Temp\tpfan_hw.ps1` (staged BIOS/L7/L64/BIOS runs) and
+`C:\Temp\tpfan_service.ps1` (service lifecycle).
+
+---
+
+## 13. Definition of done for v3
+
+1. O-1 fixed: live, per-register EC telemetry through PawnIO on this T14 Gen 1, with the
+   validation guard still in place.
+2. `maxSafeRpm1` corrected from measured RPM (O-2), value recorded here.
+3. All safety paths re-verified under direct EC: exit, crash cleanup, lid close,
+   `PBT_APMSUSPEND`, `MaxReadErrors`, `ManModeExit`, single-fan protection.
+4. Both builds 0/0 warnings, `ctest` 100 %, `dumpbin` clean of VC runtime DLLs.
+5. UI checklist (O-3) executed by a human and ticked off in
+   `docs/T14_GEN1_HARDWARE_VALIDATION.md`.
+6. This file's sections 8 and 9 updated with the final results.

@@ -191,6 +191,7 @@ struct EcRawState {
     uint8_t fan2Ctrl = 0x80;
     int fan1Rpm = 0;
     int fan2Rpm = 0;
+    bool rpmValid = true; // false when the transport has no tachometer (WMI/ACPI tier)
     std::array<int, 12> rawSensors{}; // raw EC Celsius values (0 or 128 = n/a)
     bool valid = true;
 };

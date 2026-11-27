@@ -162,7 +162,16 @@ public:
         if (!effectContext || !transformGraph) return E_INVALIDARG;
 
         if (!effectContext->IsShaderLoaded(kGuidThermalGlitchShader)) {
+            auto reportCompileFailure = [](const char* profile, ID3DBlob* err) {
+                if (!err) return;
+                OutputDebugStringA("[TPFanCtrl3] D3DCompile ");
+                OutputDebugStringA(profile);
+                OutputDebugStringA(" failed:\n");
+                OutputDebugStringA(static_cast<const char*>(err->GetBufferPointer()));
+            };
+
             ID3DBlob* psBlob = nullptr;
+            ID3DBlob* errBlob = nullptr;
             HRESULT hr = D3DCompile(
                 kThermalGlitchHlsl,
                 sizeof(kThermalGlitchHlsl) - 1,
@@ -174,8 +183,10 @@ public:
                 D3DCOMPILE_OPTIMIZATION_LEVEL3,
                 0,
                 &psBlob,
-                nullptr);
+                &errBlob);
             if (FAILED(hr) || !psBlob) {
+                reportCompileFailure("ps_4_0", errBlob);
+                if (errBlob) { errBlob->Release(); errBlob = nullptr; }
                 if (psBlob) psBlob->Release();
                 hr = D3DCompile(
                     kThermalGlitchHlsl,
@@ -188,12 +199,15 @@ public:
                     D3DCOMPILE_OPTIMIZATION_LEVEL3,
                     0,
                     &psBlob,
-                    nullptr);
+                    &errBlob);
             }
             if (FAILED(hr) || !psBlob) {
+                reportCompileFailure("ps_4_0_level_9_3", errBlob);
+                if (errBlob) { errBlob->Release(); errBlob = nullptr; }
                 if (psBlob) psBlob->Release();
                 return FAILED(hr) ? hr : E_FAIL;
             }
+            if (errBlob) { errBlob->Release(); errBlob = nullptr; }
 
             hr = effectContext->LoadPixelShader(
                 kGuidThermalGlitchShader,

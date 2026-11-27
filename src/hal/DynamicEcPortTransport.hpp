@@ -55,6 +55,9 @@ private:
 
 #ifdef _WIN32
     void* dllHandle_ = nullptr;
+    // Serialises EC transactions with Windows' ACPI EC driver; both PawnIO LPC/EC modules
+    // document that the "\BaseNamedObjects\Access_EC" mutant must be held.
+    void* ecMutex_ = nullptr;
 
     // PawnIO runtime-bound C API (PawnIOLib.dll)
     void* pawnHandle_ = nullptr;
@@ -72,6 +75,10 @@ private:
     PawnCloseFn pawnClose_ = nullptr;
     std::string pawnReadProc_ = "ioctl_pio_read";
     std::string pawnWriteProc_ = "ioctl_pio_write";
+    // LpcThinkpadEC/LpcACPIEC declare ioctl_pio_read(port) and ioctl_pio_write(port, value).
+    // Older module builds take an extra width argument, so the verified arity is recorded here.
+    size_t pawnReadInCount_ = 1;
+    size_t pawnWriteInCount_ = 2;
 
     // TVicPort runtime-bound C API (TVicPort.dll)
     using ReadPortFn = unsigned char(__stdcall*)(unsigned short);

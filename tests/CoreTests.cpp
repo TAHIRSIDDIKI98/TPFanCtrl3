@@ -1,3 +1,9 @@
+// Release builds define NDEBUG, which would turn every assert() below into a no-op and let the
+// suite pass vacuously. Force assertions on for the test binary so the checks really run.
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+
 #include "../src/core/EcMemoryMap.hpp"
 #include "../src/core/FileLogger.hpp"
 #include "../src/core/IniConfig.hpp"
@@ -29,6 +35,29 @@ static_assert(std::string_view(SeriesToString(ThinkPadSeries::T)) == "T");
 static_assert(std::to_underlying(FanMode::Smart) == 2);
 
 namespace {
+
+// Behaves like the Tier 1 WMI/ACPI transport: real temperatures, but no tachometer at all.
+class NoTachometerTransport final : public IEcTransport {
+public:
+    bool Initialize() override { return true; }
+    void Shutdown() override {}
+    std::string Name() const override { return "WMI/ACPI (no tachometer)"; }
+    TransportTier Tier() const override { return TransportTier::NativeWmiAcpi; }
+    bool SupportsRawEcWrite() const override { return false; }
+    bool ReadTelemetry(EcRawState& outState) override {
+        outState = EcRawState{};
+        outState.rawSensors[0] = 60;
+        outState.fan1Ctrl = 4;
+        outState.fan2Ctrl = 4;
+        outState.fan1Rpm = 0;
+        outState.fan2Rpm = 0;
+        outState.rpmValid = false;
+        outState.valid = true;
+        return true;
+    }
+    bool WriteFanLevel(int, int) override { return true; }
+    bool ToggleBluetooth(bool) override { return false; }
+};
 
 void TestModelDatabaseCoverage() {
     const auto& all = ModelDatabase::AllModels();
@@ -526,6 +555,25 @@ void TestFahrenheitConversionAndSingleFanStallGuard() {
     assert(!singleEngine.Snapshot().emergencyActive);
 }
 
+// A transport without a tachometer must never report a fan stall just because RPM reads 0.
+void TestNoTachometerTransportDoesNotRaiseFanStall() {
+    const auto* t14 = ModelDatabase::FindById("t14-t14s-gen1-4-intel");
+    assert(t14);
+    AppConfig cfg = IniConfig::CreateDefault();
+    ModelDatabase::ApplyModelPreset(cfg, *t14, ThermalProfileKind::Balanced);
+
+    auto transport = std::make_shared<NoTachometerTransport>();
+    SmartCurveEngine engine(cfg, transport);
+    engine.SetFanCount(t14->fanCount);
+    engine.SetMode(FanMode::Manual);
+    engine.SetFanManualLevel(0, 4);
+    for (int i = 0; i < 6; ++i) {
+        engine.StepCycle("11/27/2026 06:00:00");
+    }
+    assert(!engine.Snapshot().fanHardwareFailure);
+    assert(engine.Snapshot().readErrorCount == 0);
+}
+
 } // namespace
 
 int main() {
@@ -540,6 +588,7 @@ int main() {
     TestAutoPowerSwitchingAndIniRoundTrip();
     TestEmergencyProtocolAndGlitchTrigger();
     TestFahrenheitConversionAndSingleFanStallGuard();
+    TestNoTachometerTransportDoesNotRaiseFanStall();
     std::cout << "All TPFanCtrl3 C++26 core unit tests passed.\n";
     return 0;
 }

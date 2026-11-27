@@ -39,3 +39,8 @@
 ## Debugging folder
 *Debug/
 *release/
+
+# Build trees
+build/
+bin/
+obj/
