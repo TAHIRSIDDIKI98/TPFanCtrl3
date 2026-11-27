@@ -6,6 +6,7 @@
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20(x64%20%26%20ARM64)-00F0FF?style=for-the-badge&logo=windows&logoColor=black)](#supported-20202026-thinkpad-matrix)
 [![C++26](https://img.shields.io/badge/Engine-Native%20C%2B%2B26%20%2B%20Direct2D-FF2A3C?style=for-the-badge&logo=cplusplus&logoColor=white)](#building-from-source)
+[![Web Sim](https://img.shields.io/badge/Interactive-Web%20Simulation%20(Port%203000)-00FF9F?style=for-the-badge&logo=react&logoColor=black)](#interactive-web-simulation--ini-tuning-console)
 [![Security](https://img.shields.io/badge/HVCI%20%2F%20Core%20Isolation-PawnIO%20%26%20WMI%20Safe-00FF9F?style=for-the-badge)](#tiered-hvci-safe-hardware-architecture)
 [![Dependencies](https://img.shields.io/badge/External%20Deps-Zero%20(Single%20.EXE)-FCEE0A?style=for-the-badge)](#why-tpfanctrl3)
 [![License](https://img.shields.io/badge/License-Unlicense-1F2B3D?style=for-the-badge)](LICENSE)
@@ -13,6 +14,35 @@
 *Built for **ThinkPad X1 Carbon, X1 Extreme, X1 2-in-1, T14 / T14s, T16, P1, P16, P14s, Z13, Z16, L14–L16, and E14–E16** across **Intel Core / Core Ultra**, **AMD Ryzen / Ryzen AI**, and **Qualcomm Snapdragon X (ARM64)**.*
 
 </div>
+
+---
+
+## Interactive Web Simulation & INI Tuning Console
+
+Want to test **TPFanCtrl3** curves, `TPFanControl.ini` configs, dual-fan profiles, and fault-handling flows directly in a browser—even on macOS, Linux, or before flashing a `TPFanControl.ini` onto your ThinkPad? This repository includes a **full interactive TypeScript + React web simulation** mirroring the C++26 `SmartCurveEngine`, `ModelDatabase`, `IniConfig`, and `VirtualEcTransport`:
+
+### Quick Launch (Browser Console on Port 3000)
+
+```bash
+npm install
+npm run dev
+```
+
+Open **`http://localhost:3000`** in any modern browser (or use the live preview when running in AI Studio).
+
+### What You Can Do in the Web Simulation
+
+| Workspace Area | Interactive Features |
+| :--- | :--- |
+| **Dual Radial Tachometers & Mode Switcher** | Switch live between `BIOS`, `Smart 1`, `Smart 2`, and `Manual` (`0–7`, `MAX 64` Disengaged), toggle AC / Battery auto-switching, `°C`/`°F` conversion, and link/unlink Fan 1 + Fan 2 sliders |
+| **Spectrum Sensor Heatmap (12 EC Channels)** | Inspect live hex registers `0x78–0x7F` & `0xC0–0xC3`, view persistent `↑XX°` peak-hold readouts (`Clear Peaks`), click any sensor to ignore it, and tune inline `-`/`+` `SensorOffset1..12` values |
+| **Curves Tab (Draggable Step Editor)** | Drag curve breakpoints on the live chart, switch **Whisper / Balanced / Performance** acoustic presets, and configure independent CPU/GPU fan curves on dual-fan models (`0x31`) |
+| **ThinkPad Catalog (14 Models)** | Preview SMBIOS profiles, RPM limits, and topology for 2020–2026 X1, T, P, Z, L, and E series (Intel, AMD Ryzen, Snapdragon X ARM64) and apply their factory curve presets |
+| **INI Validator & Export Tab** | Edit or paste raw `TPFanControl.ini`, catch non-monotonic steps / `Lev64Norm` / dual-fan warnings live, and click **Export INI** to download a ready-to-use `TPFanControl.ini` for `TPFanCtrl3.exe` |
+| **EC Diagnostics & Sim Tab** | Toggle **`Sandbox`** (resets synthetic peaks on state switch), adjust **CPU / GPU / Ambient** thermal load sliders, toggle `UseTWR`, and inject **`EC Error`**, **`Fan Stall`**, or **`Lid Closed`** faults to trigger the **Emergency Protocol** overlay + screen-space glitch effect |
+| **Classic Dialog & Mini-HUD Modes** | Switch live from `Modern Dark` to the nostalgic **Classic Win32 Dialog** (`Standard` & `Slim`, showing `0x40 Disengaged / Full Speed`) or floating **Mini-HUD** |
+
+> **Hardware Note**: The web simulation uses the safe in-memory `VirtualEcTransport` thermal physics model and **never accesses physical EC ports**. For real Windows 10/11 hardware fan control via PawnIO / WMI, build and run the native C++26 binary **`TPFanCtrl3.exe`** below.
 
 ---
 
@@ -104,6 +134,15 @@ ctest --test-dir build/x64 -C Release --output-on-failure
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Complete codebase, EC register map & Direct2D shader blueprint
 - [docs/BUILD_AND_TEST_WINDOWS.md](docs/BUILD_AND_TEST_WINDOWS.md) — MSVC `/W4` build playbook, `/MT` binary checks & fix recipes
 - [docs/T14_GEN1_HARDWARE_VALIDATION.md](docs/T14_GEN1_HARDWARE_VALIDATION.md) — Real-hardware ThinkPad T14 Gen 1 safety & verification guide
+- [docs/SESSION_LOG_V3_WINDOWS_MSVC_T14GEN1.md](docs/SESSION_LOG_V3_WINDOWS_MSVC_T14GEN1.md) — Chronological MSVC / T14 Gen 1 build log & open hardware defects (`O-1`..`O-7`)
+
+### Running the Web Simulation Build & Type Check
+```bash
+npm install
+npm run lint     # TypeScript strict check (tsc --noEmit)
+npm run build    # Production bundle verification
+npm run dev      # Interactive simulator on http://localhost:3000
+```
 
 ---
 

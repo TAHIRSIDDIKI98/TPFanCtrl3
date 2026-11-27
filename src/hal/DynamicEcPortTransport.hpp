@@ -3,6 +3,7 @@
 #include "IEcTransport.hpp"
 #include "../core/EcMemoryMap.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -39,6 +40,7 @@ private:
     void EmitDebug(const std::string& msg) const;
 
     bool WaitForFlags(uint16_t port, uint8_t flags, bool onoff, int timeoutMs);
+    bool PrepareEcTransactionUnlocked(bool allowFailover);
     bool ReadByteFromECUnlocked(int offset, uint8_t& outData);
     bool WriteByteToECUnlocked(int offset, uint8_t data);
     bool ReadTwrSensorsUnlocked(std::array<int, 12>& outSensors);

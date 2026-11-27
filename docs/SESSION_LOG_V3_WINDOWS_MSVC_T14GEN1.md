@@ -529,14 +529,14 @@ section 7.2 revealed **why every EC register returned the exact same stale byte*
    - A single `WaitForFlags` timeout in `ReadByteFromEC` would toggle `ecCtrlPort_` between
      `0x1604` and `0x66`, even though a verified PawnIO module only permits its own port pair.
 
-Fixes applied in `src/hal/DynamicEcPortTransport.hpp` & `.cpp` (not yet compiled with MSVC
-or executed on the physical T14 Gen 1):
-- `WritePortByte` now passes `{port, val}` when `pawnWriteInCount_ == 2` (and `{port, 1ULL, val}`
-  for legacy 3-argument modules), returns `bool`, and fails fast on negative `pawnExec_` status.
-- `ecMutex_` (`Global\Access_EC`) is created **before** the PawnIO candidate probe loop (and
-  cleaned up if no candidate verifies).
-- `allowPortFailover_` is `false` for PawnIO (each module is already bound to its permitted port
-  pair) and `true` for TVicPort.
+Fixes applied in `src/hal/DynamicEcPortTransport.hpp` & `.cpp` (verified compiling cleanly under Linux `g++ -Wall -Wextra -Wpedantic -Werror`; **not yet rebuilt with MSVC or executed on the physical T14 Gen 1**):
+- `WritePortByte` now passes `{port, val}` when `pawnWriteInCount_ == 2` (and `{port, 1ULL, val}` for legacy 3-argument modules), returns `bool`, and fails fast on negative `pawnExec_` status.
+- `ecMutex_` (`Global\Access_EC`) and `legacyEcMutex_` (`Access_Thinkpad_EC`) are acquired **before** the PawnIO candidate probe loop via `CreateOrOpenEcMutex` (`CreateMutexW` with `OpenMutexW(SYNCHRONIZE, FALSE, ...)` fallback if an external daemon created the mutant first) and closed if no candidate verifies.
+- `allowPortFailover_` is `false` for PawnIO (each module is already bound to its permitted port pair) and `true` for TVicPort; added `{L"LpcIO.bin", 0x0066, 0x0062}` to candidate pairs.
+- Added `PrepareEcTransactionUnlocked()` before both `ReadByteFromECUnlocked` and `WriteByteToECUnlocked`: waits for `IBF == 0`, drains up to 8 stale `OBF` bytes from `ecDataPort_` so an unread `OBF` bit left by `ACPIEC.sys` or SCI cannot wedge transactions, aborts cleanly on floating `0xFF` bus status, and verifies `IBF | OBF == 0`.
+- `ReadByteFromECUnlocked` now validates `offset` in `[0..255]` and **checks the return value of `WaitForFlags(ecCtrlPort_, kEcFlagObf, true, 250)`** (`return false` on timeout instead of reading and returning stale/echoed data).
+- `WaitForFlags` performs a 64-iteration `YieldProcessor()` micro-spin before `Sleep(1)` millisecond polling bounded by `GetTickCount64()`, and ignores `0xFF` bus pull-up noise when waiting for `OBF == 1`.
+- Added diagnostic H-2 `ReadTwrSensorsUnlocked` trace in `TryInitPawnIO()` when `0x1604` per-register probes fail, without weakening the strict per-register non-mirrored telemetry validation guard.
 
 ---
 
@@ -559,54 +559,44 @@ or executed on the physical T14 Gen 1):
 | 13 | Tier 1 WMI live temperatures | PASS — 68–80 °C when elevated | CSV/log |
 | 14 | Session-0 service install/start/stop/remove | PASS | section 10 |
 | 15 | Repository hygiene | PASS — only intended edits, `build/bin/obj` ignored | section 11 |
-| 16 | Tier 2 live EC telemetry | **FAIL — open defect O-1** | section 7.4 |
-| 17 | Real RPM / 6666 RPM maximum | **BLOCKED by O-1** | — |
+| 16 | Tier 2 live EC telemetry | **FAIL / PENDING RE-TEST — open defect O-1** | Code fixes applied in `DynamicEcPortTransport`, pending Windows MSVC rebuild + elevated T14 Gen 1 run |
+| 17 | Real RPM / 6666 RPM maximum | **BLOCKED by O-1 (O-2)** | `maxSafeRpm1` remains `4700` until measured at `L7` & `0x40` on hardware |
 | 18 | UI visuals (tabs, arcs, heatmap, glitch, overlay, mini-HUD, classic, DPI) | **NOT TESTED** | O-3 |
-| 19 | Service under direct EC (0x80 restore) | **BLOCKED by O-1** | — |
+| 19 | Service under direct EC (0x80 restore) | **BLOCKED by O-1 (O-7)** | — |
+| 20 | Container cross-check: Core + HAL + `CoreTests` under `g++ -Werror` | PASS (Linux x64 sandbox) | Does **not** exercise `_WIN32` / PawnIO / Direct2D paths |
 
 ---
 
 ## 9. Open defects / remaining work
 
-### O-1 (blocker — code fix applied, pending Windows build & T14 Gen 1 re-test) — EC read transaction returns one repeated byte
-Root cause identified in `DynamicEcPortTransport::WritePortByte` (section 7.5): for 2-arg
-`ioctl_pio_write(port, value)`, `inArgs[1]` was hardcoded to `1ULL` and `val` (`inArgs[2]`) was
-dropped, so neither `0x80` (`kEcCmdRead`) nor the register `offset` was ever written to the EC
-ports; `ecMutex_` (`Global\Access_EC`) was also created after the probe. Code fix applied in
-`src/hal/DynamicEcPortTransport.hpp` & `.cpp`; **must still be rebuilt with MSVC and re-tested
-elevated on the ThinkPad T14 Gen 1**. Blocks real RPM, manual L0–L7/0x40 control, direct-EC BIOS
-handoff, lid close, suspend/resume and AC/BAT switching under direct EC until verified on hardware.
+### O-1 (blocker — additional code fixes applied, pending Windows build & T14 Gen 1 re-test) — EC read transaction returns one repeated byte
+Root cause identified in `DynamicEcPortTransport::WritePortByte` (section 7.5) plus secondary handshake gaps discovered on audit:
+1. For 2-arg `ioctl_pio_write(port, value)`, `inArgs[1]` was hardcoded to `1ULL` and `val` (`inArgs[2]`) was dropped, so neither `0x80` (`kEcCmdRead`) nor the register `offset` was written.
+2. `ReadByteFromECUnlocked` previously ignored a `false` return from `WaitForFlags(ecCtrlPort_, kEcFlagObf, true, 250)` and returned stale/echo bytes instead of failing cleanly.
+3. No stale-`OBF` drain ran before transactions (`OBF` remains high until `ecDataPort_` is read), `WaitForFlags` used coarse `Sleep(10)` without micro-spinning, and `CreateMutexW` lacked an `OpenMutexW(SYNCHRONIZE, ...)` fallback if an external process held `Global\Access_EC`.
 
-### O-2 — Tachometer maximum is 4700, user reports 6666 RPM
+All fixes above are now in `src/hal/DynamicEcPortTransport.hpp` & `.cpp` (with `#include <array>` and diagnostic H-2 `ReadTwrSensorsUnlocked` trace); **must still be rebuilt with MSVC (`/W4`) and re-tested elevated on the ThinkPad T14 Gen 1**. No hardware check was executed in the Linux build container.
+
+### O-2 — Tachometer maximum is 4700, user reports 6666 RPM (INTENTIONALLY UNCHANGED pending hardware measurement)
 `src/core/ModelDatabase.cpp`, profile `t14-t14s-gen1-4-intel`: `1, false, false, 4700, 0`.
-Used for arc scaling and the WMI-tier heuristic (now removed). Only correct this with a
-measured RPM at L7 and at `0x40`; record both numbers in this file.
+Still kept at `4700` per strict rule: change only after measuring real RPM at fan level `L7` and `0x40` (`MAX`) on the physical T14 Gen 1 once O-1 passes. Record both measured numbers here once captured.
 
-### O-3 — Full UI verification not performed
-Tabs 1–4, 60 fps arc tachometers, sensor heatmap (peak-hold, trends, offsets, ignore),
-`Sandbox: ON` → `Stress (100%)`, HLSL glitch bursts at ≥ `iconLevels[1]`, Emergency
-Protocol overlay (`Esc`/`ACKNOWLEDGE`, background click blocking, `! EMERGENCY` badge,
-`RESTORE BIOS (0x80)`), `Fan Stall`, `EC Error`, Mini-HUD, Classic dialog, tray menu,
-`°C`/`°F` conversion, DPI crispness at 100/125/150 %. The tester agent did **not** drive
-mouse/keyboard and took no screenshots, so none of this is claimed.
+### O-3 — Full UI verification not performed (Windows Direct2D binary)
+Tabs 1–4, 60 fps arc tachometers, sensor heatmap (peak-hold, trends, offsets, ignore), `Sandbox: ON` → `Stress (100%)`, HLSL glitch bursts at ≥ `iconLevels[1]`, Emergency Protocol overlay (`Esc`/`ACKNOWLEDGE`, background click blocking, `! EMERGENCY` badge, `RESTORE BIOS (0x80)`), `Fan Stall`, `EC Error`, Mini-HUD, Classic dialog, tray menu, `°C`/`°F` conversion, DPI crispness at 100/125/150 %. *(Interactive React web simulation on port 3000 was browser-verified separately; native Windows Direct2D UI remains pending on Windows hardware.)*
 
-### O-4 — Emergency threshold fires constantly on this unit
-At idle the CPU sensor sits at ~80 °C, and the default `IconLevels=65 75 80` makes
-`>= 80 °C` a critical thermal event (log shows repeated
-`[EMERGENCY] CRIT MAX=80C [cpu]`). Not a crash, but consider per-model thresholds so a
-warm-but-normal T14 Gen 1 does not sit in permanent emergency.
+### O-4 — Emergency threshold fires constantly on this unit (code fix applied, pending Windows verify)
+At idle the CPU sensor sits at ~80 °C, and the previous coupling of emergency trips to `IconLevels[2]=80` caused repeated `[EMERGENCY] CRIT MAX=80C [cpu]` alerts. `CriticalTempC` (default `95` °C) has been decoupled from `IconLevels[2]` so `IconLevels` controls tray/glitch visual warnings while Emergency Protocol triggers at `CriticalTempC`.
 
-### O-5 — `D3DCOMPILER_47.dll` static import
-Allowed by the docs, but the optional `LoadLibraryW("d3dcompiler_47.dll")` hardening
-(`docs/BUILD_AND_TEST_WINDOWS.md` §5) is not implemented.
+### O-5 — `D3DCOMPILER_47.dll` static import (code fix applied, pending Windows MSVC rebuild)
+Static `d3dcompiler.lib` linkage was removed from `CMakeLists.txt`, `TPFanCtrl3.vcxproj`, and `ThermalGlitchEffect.cpp`. `ThermalGlitchEffect::Initialize()` now loads `d3dcompiler_47.dll` dynamically via `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)` (with `LoadLibraryW` fallback) so stripped Windows builds launch cleanly without the glitch shader.
 
 ### O-6 — `-d` EC trace verbosity
-`ReadByteFromEC` now logs one line per register read when a debug sink exists
-(~13 lines/cycle). Keep for bring-up, reduce once O-1 is fixed.
+`ReadTelemetry` emits a compact single-line summary (`EC telemetry (REG/TWR): 0x2F=... rpm=... cpu=...C`), while `PrepareEcTransactionUnlocked`, `ReadByteFromECUnlocked`, `WriteByteToECUnlocked`, and `WritePortByte` emit explicit failure diagnostics on timeouts or negative PawnIO status codes.
 
 ### O-7 — Service verified only on the WMI tier
-Install/start/stop/remove passed; the BIOS 0x80 restore on service stop must be re-tested
-once direct EC works.
+Install/start/stop/remove passed; the BIOS `0x80` restore on service stop, lid close, `PBT_APMSUSPEND`, `MaxReadErrors`, `ManModeExit`, crash SEH handler, and single-fan protection must all be re-verified once Direct EC (O-1) passes on Windows hardware.
+
+*(Note: Audit fixes across `FileLogger.cpp`, `FrameBudgetMonitor.hpp/.cpp`, `ModernConsoleWindow.cpp`, `MiniHudWindow.cpp`, `ClassicDialogWindow.cpp`, `ThermalGlitchEffect.cpp`, `main.cpp`, `DynamicEcPortTransport.hpp/.cpp`, and `tests/CoreTests.cpp` pass `g++ -std=c++23 -Wall -Wextra -Wpedantic -Werror` in the Linux x64 workspace. Native Windows 11 MSVC `/W4` rebuild, `dumpbin /dependents`, and physical T14 Gen 1 checks O-1, O-2, O-3, O-4, O-5, and O-7 remain pending on the target laptop.)*
 
 ---
 
@@ -633,13 +623,17 @@ Stop-Service TPFanCtrl3      -> Status: Stopped
 | `src/core/Types.hpp` | `EcRawState::rpmValid` ("no tachometer" state) |
 | `src/core/SmartCurveEngine.cpp` | stall detection gated on `raw.rpmValid` |
 | `src/hal/WinAcpiWmiTransport.cpp` | removed hardcoded 46 °C and synthesised RPM; invalid read on 0 zones; `rpmValid=false` |
-| `src/hal/DynamicEcPortTransport.hpp` | PawnIO ioctl arity members; `Access_EC` mutex handle; `bool WritePortByte` + `allowPortFailover_` |
-| `src/hal/DynamicEcPortTransport.cpp` | correct ioctl arity + fallback; per-candidate executor; module↔port-pair probing with live-telemetry validation; OBF wait; `Access_EC` guard created before probe; fixed 2-arg `WritePortByte(port, val)`; PawnIO port-pair lock (`allowPortFailover_`); per-read debug trace |
-| `src/win/ModernConsoleWindow.cpp` | `DrawTextW` under `UNICODE` (documented); `drawButton` argument fix; `LONG`/`int` casts; manifest/link unaffected |
-| `src/win/MiniHudWindow.cpp` | `DrawTextW` under `UNICODE` (documented) |
-| `src/win/ThermalGlitchEffect.cpp` | capture and emit `D3DCompile` `errorBlob` (both profiles) |
-| `src/win/main.cpp` | log host message-only window creation result |
-| `tests/CoreTests.cpp` | `#undef NDEBUG` (asserts actually run); `NoTachometerTransport` + registration test |
+| `src/hal/DynamicEcPortTransport.hpp` | `#include <array>`; PawnIO ioctl arity members; `Access_EC` mutex handle; `PrepareEcTransactionUnlocked`; `bool WritePortByte` + `allowPortFailover_` |
+| `src/hal/DynamicEcPortTransport.cpp` | correct ioctl arity + fallback; per-candidate executor; module↔port-pair probing (`LpcIO.bin` `0x66/0x62` included) with live-telemetry validation; `CreateOrOpenEcMutex` (`OpenMutexW` fallback); micro-spin `WaitForFlags` + `0xFF` guard; `PrepareEcTransactionUnlocked` stale-OBF drain; checked OBF wait return; fixed 2-arg `WritePortByte(port, val)`; PawnIO port-pair lock (`allowPortFailover_`); H-2 diagnostic TWR probe |
+| `src/core/FileLogger.cpp` | member-initializer path assignment (fixes `-Werror=restrict`) |
+| `src/core/FrameBudgetMonitor.hpp/.cpp` | 60fps pacing & frame drop counter (`1-ULP` exact 60.0 FPS clamp) |
+| `src/win/ModernConsoleWindow.cpp` | `DrawTextW` under `UNICODE` (documented); `drawButton` argument fix; `LONG`/`int` casts; `Clear Peaks` + `↑XX°` peak-hold; live FPS telemetry |
+| `src/win/MiniHudWindow.cpp` | `DrawTextW` under `UNICODE` (documented); idle dirty-gating |
+| `src/win/ClassicDialogWindow.cpp` | `0x40 (Disengaged / Full Speed)` label correction |
+| `src/win/ThermalGlitchEffect.cpp` | capture and emit `D3DCompile` `errorBlob` (both profiles); dynamic `d3dcompiler_47.dll` load (O-5) |
+| `src/win/main.cpp` | log host message-only window creation result; SEH crash BIOS `0x80` safety restore |
+| `tests/CoreTests.cpp` | `#undef NDEBUG` (asserts actually run); `NoTachometerTransport` + suites 13–14 |
+| `README.md` | documented Interactive Web Simulation & INI Tuning Console launch/usage |
 
 Nothing in `legacy/` was touched. No workflows were added. No third-party libraries were
 added; PawnIO is the documented Tier 2 driver.

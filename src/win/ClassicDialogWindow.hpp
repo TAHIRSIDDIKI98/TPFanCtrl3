@@ -40,6 +40,7 @@ struct WindowCallbacks {
     std::function<void(int fanIndex, int pointIdx)> onRemoveCurvePoint;
     std::function<void()> onMinimizeToTray;
     std::function<void()> onRequestExit;
+    std::function<void(const std::vector<std::string>&)> onFlushFrameBudgetLogs;
 };
 
 class ClassicDialogWindow {

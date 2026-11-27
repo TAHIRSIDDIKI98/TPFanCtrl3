@@ -9,9 +9,7 @@ namespace tpfan {
 namespace fs = std::filesystem;
 
 FileLogger::FileLogger(std::string directory, size_t maxLogBytes)
-    : dir_(std::move(directory)), maxLogBytes_(maxLogBytes) {
-    if (dir_.empty()) dir_ = ".";
-}
+    : dir_(directory.empty() ? std::string(".") : std::move(directory)), maxLogBytes_(maxLogBytes) {}
 
 void FileLogger::SetDirectory(const std::string& directory) {
     std::lock_guard<std::mutex> lock(mtx_);

@@ -80,8 +80,7 @@ FrameBudgetStats FrameBudgetMonitor::Stats() const noexcept {
     st.maxFrameMs = maxV;
     // Direct2D SwapChain Present(0, 0) measures active pipeline frame work; cap reported
     // display-budget rate at 60.0 FPS when work stays inside the 16.67 ms 60Hz budget.
-    const double pacedMs = std::max(kBudgetMs, st.avgFrameMs);
-    st.fps = 1000.0 / pacedMs;
+    st.fps = (st.avgFrameMs <= kBudgetMs) ? 60.0 : (1000.0 / st.avgFrameMs);
     return st;
 }
 

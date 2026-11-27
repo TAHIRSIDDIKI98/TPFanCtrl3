@@ -163,6 +163,8 @@ void ClassicDialogWindow::SyncFromState(
     std::string stateText;
     if (snap.fan1Ctrl & 0x80) {
         stateText = "0x80 (BIOS Controlled)";
+    } else if (snap.fan1Ctrl == 64) {
+        stateText = "0x40 (Disengaged / Full Speed)";
     } else {
         char buf[64];
         std::snprintf(buf, sizeof(buf), "0x%02x (Fan Level %d, Non Bios)", snap.fan1Ctrl, snap.fan1Ctrl & 0x3F);

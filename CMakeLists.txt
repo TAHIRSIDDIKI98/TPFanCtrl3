@@ -31,6 +31,7 @@ endif()
 add_library(tpfanctrl3_core STATIC
     src/core/EcMemoryMap.cpp
     src/core/FileLogger.cpp
+    src/core/FrameBudgetMonitor.cpp
     src/core/ModelDatabase.cpp
     src/core/IniConfig.cpp
     src/core/SmartCurveEngine.cpp
@@ -55,7 +56,6 @@ if(WIN32)
         d2d1
         d3d11
         dxgi
-        d3dcompiler
         dxguid
         dwrite
         dwmapi

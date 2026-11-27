@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../core/FrameBudgetMonitor.hpp"
 #include "../core/Types.hpp"
 #include "ClassicDialogWindow.hpp"
 
@@ -214,6 +215,10 @@ private:
     int hoverHitIdx_ = -1;
     int hoverNodeIdx_ = -1;
     bool mouseTracked_ = false;
+    bool isMinimized_ = false;
+
+    FrameBudgetMonitor frameBudget_;
+    LARGE_INTEGER qpcFreq_{};
 #endif
 };
 

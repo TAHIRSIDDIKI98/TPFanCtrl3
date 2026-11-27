@@ -6,6 +6,7 @@
 
 #include "../src/core/EcMemoryMap.hpp"
 #include "../src/core/FileLogger.hpp"
+#include "../src/core/FrameBudgetMonitor.hpp"
 #include "../src/core/IniConfig.hpp"
 #include "../src/core/ModelDatabase.hpp"
 #include "../src/core/SmartCurveEngine.hpp"
@@ -24,6 +25,8 @@ using namespace tpfan;
 
 // Compile-time C++26 constexpr verification of EC tachometer math & discrete stops
 static_assert(DecodeTachometerRpm(0xE8, 0x03, 0) == 1000);
+static_assert(DecodeTachometerRpm(0x0A, 0x1A, 0) == 6666);
+static_assert(DecodeTachometerRpm(0xFF, 0xFF, 2500) == 2500);
 static_assert(DecodeTachometerRpm(0xFF, 0x7F, 3450) == 3450);
 static_assert(SnapToDiscreteFanStop(5) == 5);
 static_assert(SnapToDiscreteFanStop(55) == 64);
@@ -337,6 +340,7 @@ void TestSensorHeatmapPeaksTrendsAndOffsets() {
     ModelDatabase::ApplyModelPreset(cfg, p1, ThermalProfileKind::Balanced);
     cfg.iconLevels = {55, 65, 78};
     cfg.manModeExit = 80;
+    cfg.criticalTempC = 78;
 
     auto virt = std::make_shared<VirtualEcTransport>(p1);
     virt->Initialize();
@@ -447,6 +451,7 @@ void TestEmergencyProtocolAndGlitchTrigger() {
     ModelDatabase::ApplyModelPreset(cfg, p1, ThermalProfileKind::Balanced);
     cfg.iconLevels = {55, 72, 80};
     cfg.manModeExit = 78;
+    cfg.criticalTempC = 78;
     cfg.maxReadErrors = 3;
 
     auto virt = std::make_shared<VirtualEcTransport>(p1);
@@ -499,9 +504,15 @@ void TestEmergencyProtocolAndGlitchTrigger() {
     assert(!engine.Snapshot().fanHardwareFailure);
     assert(!engine.Snapshot().emergencyActive);
 
-    // EC read error triggers Emergency Protocol immediately
+    // Consecutive EC read errors trigger Emergency Protocol at the transient grace threshold (3)
     virt->InjectReadError(true);
     assert(!engine.StepCycle("11/27/2026 04:55:28"));
+    assert(!engine.Snapshot().emergencyActive);
+    virt->InjectReadError(true);
+    assert(!engine.StepCycle("11/27/2026 04:55:30"));
+    assert(!engine.Snapshot().emergencyActive);
+    virt->InjectReadError(true);
+    assert(!engine.StepCycle("11/27/2026 04:55:32"));
     assert(engine.Snapshot().emergencyActive);
     assert(engine.Snapshot().fanHardwareFailure);
 }
@@ -574,6 +585,155 @@ void TestNoTachometerTransportDoesNotRaiseFanStall() {
     assert(engine.Snapshot().readErrorCount == 0);
 }
 
+void TestCriticalTempDecouplingAndUseTwr() {
+    const auto* t14 = ModelDatabase::FindById("t14-t14s-gen1-4-intel");
+    assert(t14 != nullptr);
+
+    AppConfig cfg = IniConfig::CreateDefault();
+    ModelDatabase::ApplyModelPreset(cfg, *t14, ThermalProfileKind::Balanced);
+    assert(cfg.criticalTempC == 95);
+    assert(cfg.manModeExit == 78);
+    assert(cfg.iconLevels[1] == 75);
+
+    cfg.useTwr = true;
+    const std::string ini = IniConfig::Serialize(cfg, t14);
+    assert(ini.contains("CriticalTempC=95"));
+    assert(ini.contains("UseTWR=1"));
+    const AppConfig parsed = IniConfig::Parse(ini);
+    assert(parsed.criticalTempC == 95);
+    assert(parsed.useTwr == true);
+
+    class FixedTempTransport final : public IEcTransport {
+    public:
+        int tempC = 80;
+        uint8_t writtenLevel = 0;
+        bool failReads = false;
+        bool Initialize() override { return true; }
+        void Shutdown() override {}
+        std::string Name() const override { return "FixedTempTest"; }
+        TransportTier Tier() const override { return TransportTier::VirtualDryRun; }
+        bool SupportsRawEcWrite() const override { return false; }
+        bool ReadTelemetry(EcRawState& outState) override {
+            if (failReads) {
+                outState.valid = false;
+                return false;
+            }
+            outState = EcRawState{};
+            outState.rawSensors[0] = tempC;
+            outState.fan1Ctrl = writtenLevel;
+            outState.fan1Rpm = 3500;
+            outState.rpmValid = true;
+            outState.valid = true;
+            return true;
+        }
+        bool WriteFanLevel(int, int level) override {
+            writtenLevel = static_cast<uint8_t>(level);
+            return true;
+        }
+        bool ToggleBluetooth(bool) override { return false; }
+    };
+
+    auto tr = std::make_shared<FixedTempTransport>();
+    SmartCurveEngine engine(parsed, tr);
+    engine.SetFanCount(1);
+
+    // At 80 C with IconLevels[1]=75 and CriticalTempC=95: glitch warns, NO false emergency
+    tr->tempC = 80;
+    engine.StepCycle("11/27/2026 07:00:00");
+    assert(engine.Snapshot().glitchActive);
+    assert(!engine.Snapshot().overheatAlert);
+    assert(!engine.Snapshot().emergencyActive);
+
+    // At 95 C: CriticalTempC reached -> emergency active
+    tr->tempC = 95;
+    engine.StepCycle("11/27/2026 07:00:02");
+    assert(engine.Snapshot().overheatAlert);
+    assert(engine.Snapshot().criticalThermalEvent);
+    assert(engine.Snapshot().emergencyActive);
+
+    // Recover below 95 C -> clears
+    tr->tempC = 70;
+    engine.StepCycle("11/27/2026 07:00:04");
+    assert(!engine.Snapshot().emergencyActive);
+
+    // Same-cycle ManModeExit switch from Manual -> Smart
+    engine.SetMode(FanMode::Manual);
+    engine.SetFanManualLevel(0, 1);
+    engine.StepCycle("11/27/2026 07:00:06");
+    assert(engine.Snapshot().currentMode == FanMode::Manual);
+    tr->tempC = 82; // > manModeExit (78)
+    engine.StepCycle("11/27/2026 07:00:08");
+    assert(engine.Snapshot().currentMode == FanMode::Smart);
+    assert(tr->writtenLevel > 1);
+}
+
+void TestTransientEcContentionGraceAndFrameBudget() {
+    const auto* t14 = ModelDatabase::FindById("t14-t14s-gen1-4-intel");
+    assert(t14 != nullptr);
+    AppConfig cfg = IniConfig::CreateDefault();
+    ModelDatabase::ApplyModelPreset(cfg, *t14, ThermalProfileKind::Balanced);
+    cfg.maxReadErrors = 5;
+
+    auto virt = std::make_shared<VirtualEcTransport>(*t14);
+    virt->Initialize();
+    SmartCurveEngine engine(cfg, virt);
+    engine.SetFanCount(1);
+
+    // 1 and 2 transient EC errors should NOT trigger Emergency when maxReadErrors=5 (grace threshold=3)
+    virt->InjectReadError(true);
+    assert(!engine.StepCycle("11/27/2026 07:10:00"));
+    assert(engine.Snapshot().readErrorCount == 1);
+    assert(!engine.Snapshot().emergencyActive);
+
+    virt->InjectReadError(true);
+    assert(!engine.StepCycle("11/27/2026 07:10:02"));
+    assert(engine.Snapshot().readErrorCount == 2);
+    assert(!engine.Snapshot().emergencyActive);
+
+    // 3rd consecutive error triggers emergency warning while keeping mode until maxReadErrors=5
+    virt->InjectReadError(true);
+    assert(!engine.StepCycle("11/27/2026 07:10:04"));
+    assert(engine.Snapshot().readErrorCount == 3);
+    assert(engine.Snapshot().emergencyActive);
+
+    // Recover before 5 -> error count resets
+    assert(engine.StepCycle("11/27/2026 07:10:06"));
+    assert(engine.Snapshot().readErrorCount == 0);
+
+    // FrameBudgetMonitor checks: under-budget stays capped at 60 FPS with 0 drops
+    FrameBudgetMonitor fbm;
+    for (int i = 0; i < 10; ++i) {
+        fbm.RecordFrame(3.2, 2.1, 1.1, "11/27/2026 07:15:00", "HUD");
+    }
+    auto st = fbm.Stats();
+    assert(st.fps == 60.0);
+    assert(st.droppedFrames == 0);
+    assert(fbm.ConsumePendingDropLogs().empty());
+
+    // Over-budget (> 16.67ms) records dropped frame and queues log line
+    fbm.RecordFrame(25.0, 21.0, 4.0, "11/27/2026 07:15:01", "GLITCH");
+    st = fbm.Stats();
+    assert(st.droppedFrames == 1);
+    const auto dropLogs = fbm.ConsumePendingDropLogs();
+    assert(dropLogs.size() == 1);
+    assert(dropLogs[0].contains("FRAME_DROP"));
+    assert(dropLogs[0].contains("GLITCH"));
+
+    namespace fs = std::filesystem;
+    const fs::path tmpDir = fs::temp_directory_path() / "tpfanctrl3_fbm_test";
+    std::error_code ec;
+    fs::remove_all(tmpDir, ec);
+    fs::create_directories(tmpDir, ec);
+    FileLogger logger(tmpDir.string(), 256);
+    logger.AppendFrameBudgetLogs(dropLogs);
+    assert(fs::exists(logger.FrameBudgetLogPath()));
+    fs::remove_all(tmpDir, ec);
+
+    fbm.Reset();
+    assert(fbm.Stats().totalFrames == 0);
+    assert(fbm.Stats().droppedFrames == 0);
+}
+
 } // namespace
 
 int main() {
@@ -589,6 +749,8 @@ int main() {
     TestEmergencyProtocolAndGlitchTrigger();
     TestFahrenheitConversionAndSingleFanStallGuard();
     TestNoTachometerTransportDoesNotRaiseFanStall();
+    TestCriticalTempDecouplingAndUseTwr();
+    TestTransientEcContentionGraceAndFrameBudget();
     std::cout << "All TPFanCtrl3 C++26 core unit tests passed.\n";
     return 0;
 }

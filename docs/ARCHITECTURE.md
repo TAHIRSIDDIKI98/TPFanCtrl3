@@ -29,7 +29,8 @@ TPFanCtrl3/
 │   │   ├── ModelDatabase.hpp/.cpp   # 14 ThinkPad profiles (X1/T/P/Z/L/E 2020-2026), SMBIOS matcher
 │   │   ├── IniConfig.hpp/.cpp       # TPFanControl.ini parser, serializer, validator, C<->F converter
 │   │   ├── SmartCurveEngine.hpp/.cpp# Hysteresis engine, peak-hold, trends, glitch & emergency triggers
-│   │   └── FileLogger.hpp/.cpp      # Thread-safe rotating TPFanControl.log & TPFanControl_csv.txt
+│   │   ├── FrameBudgetMonitor.hpp/.cpp # 60fps (16.67ms) Direct2D frame budget & drop logger
+│   │   └── FileLogger.hpp/.cpp      # Thread-safe rotating TPFanControl.log, CSV & frame-budget logs
 │   ├── hal/                         # Hardware Abstraction Layer (Tiered Transports)
 │   │   ├── IEcTransport.hpp         # Abstract transport interface
 │   │   ├── DynamicEcPortTransport.hpp/.cpp # Tier 2: PawnIOLib.dll -> TVicPort.dll + EC port failover
@@ -43,7 +44,7 @@ TPFanCtrl3/
 │       ├── ClassicDialogWindow.hpp/.cpp # High-DPI Win32 classic TPFanControl layout
 │       └── TrayIconHost.hpp/.cpp    # Shell_NotifyIconW + GDI dynamic temperature icon + context menu
 ├── tests/
-│   └── CoreTests.cpp                # 11 C++26 unit test suites + constexpr static_assert checks
+│   └── CoreTests.cpp                # 14 C++26 unit test suites + constexpr static_assert checks
 └── legacy/                          # Reference TPFanCtrl2 legacy source/ini files (DO NOT MODIFY)
 ```
 

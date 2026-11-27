@@ -73,6 +73,14 @@ private:
     bool legacyHeld_ = false;
     bool acquired_ = false;
 };
+
+HANDLE CreateOrOpenEcMutex(const wchar_t* name) {
+    HANDLE h = CreateMutexW(nullptr, FALSE, name);
+    if (!h) {
+        h = OpenMutexW(SYNCHRONIZE, FALSE, name);
+    }
+    return h;
+}
 #endif
 
 } // namespace
@@ -163,20 +171,21 @@ bool DynamicEcPortTransport::TryInitPawnIO() {
     };
     const ModuleCandidate candidates[] = {
         {L"LpcThinkpadEC.bin", 0x1604, 0x1600},
-        {L"LpcACPIEC.bin", 0x66, 0x62},
-        {L"LpcIO.bin", 0x1604, 0x1600},
+        {L"LpcACPIEC.bin",     0x0066, 0x0062},
+        {L"LpcIO.bin",         0x1604, 0x1600},
+        {L"LpcIO.bin",         0x0066, 0x0062},
     };
 
     const char* readCandidates[] = {"ioctl_pio_read", "ioctl_read_port"};
     const char* writeCandidates[] = {"ioctl_pio_write", "ioctl_write_port"};
 
-    // Create Global\Access_EC and legacy Access_Thinkpad_EC before probing so even the probe
-    // is serialized atomically with Windows' ACPI EC driver.
+    // Create or open Global\Access_EC and legacy Access_Thinkpad_EC before probing so even the
+    // probe is serialized atomically with Windows' ACPI EC driver.
     if (!ecMutex_) {
-        ecMutex_ = CreateMutexW(nullptr, FALSE, L"Global\\Access_EC");
+        ecMutex_ = CreateOrOpenEcMutex(L"Global\\Access_EC");
     }
     if (!legacyEcMutex_) {
-        legacyEcMutex_ = CreateMutexW(nullptr, FALSE, L"Access_Thinkpad_EC");
+        legacyEcMutex_ = CreateOrOpenEcMutex(L"Access_Thinkpad_EC");
     }
 
     bool moduleVerified = false;
@@ -279,6 +288,21 @@ bool DynamicEcPortTransport::TryInitPawnIO() {
                       "EC port pair 0x%04X/0x%04X gave no live telemetry (fanCtrl=0x%02X, temp=0x%02X, tacho=0x%02X).",
                       ecCtrlPort_, ecDataPort_, probeCtrl, probeTemp, probeTacho);
         EmitDebug(failBuf);
+
+        // Diagnostic check for Hypothesis H-2 (row-transfer window 0x1610..0x161F) without weakening
+        // the per-register validation guard required for 0x2F control and 0x84/0x85 tachometer reads.
+        if (ecCtrlPort_ == 0x1604) {
+            std::array<int, 12> twrProbe{};
+            EcMutexGuard ecGuard(ecMutex_, legacyEcMutex_);
+            if (ecGuard.Acquired() && ReadTwrSensorsUnlocked(twrProbe)) {
+                char twrBuf[160];
+                std::snprintf(twrBuf, sizeof(twrBuf),
+                              "Diagnostic TWR probe via %s returned (%d, %d, %d C) while direct 0x80 probe failed.",
+                              candidateName.c_str(), twrProbe[0], twrProbe[1], twrProbe[2]);
+                EmitDebug(twrBuf);
+            }
+        }
+
         available_ = false;
         allowPortFailover_ = true;
         driverKind_ = PortDriverKind::None;
@@ -331,10 +355,10 @@ bool DynamicEcPortTransport::TryInitTVicPort() {
     auto closeFn = reinterpret_cast<CloseDriverFn>(GetProcAddress(mod, "CloseTVicPort"));
     if (openFn && readFn && writeFn && openFn()) {
         if (!ecMutex_) {
-            ecMutex_ = CreateMutexW(nullptr, FALSE, L"Global\\Access_EC");
+            ecMutex_ = CreateOrOpenEcMutex(L"Global\\Access_EC");
         }
         if (!legacyEcMutex_) {
-            legacyEcMutex_ = CreateMutexW(nullptr, FALSE, L"Access_Thinkpad_EC");
+            legacyEcMutex_ = CreateOrOpenEcMutex(L"Access_Thinkpad_EC");
         }
         dllHandle_ = mod;
         readPortFn_ = readFn;
@@ -476,11 +500,27 @@ bool DynamicEcPortTransport::WritePortByte(uint16_t port, uint8_t val) {
 
 bool DynamicEcPortTransport::WaitForFlags(uint16_t port, uint8_t flags, bool onoff, int timeoutMs) {
 #ifdef _WIN32
-    for (int t = 0; t < timeoutMs; t += 10) {
+    if (timeoutMs <= 0) return false;
+    // Fast micro-spin before yielding the thread so microsecond EC handshakes do not stall
+    // for a full Windows scheduler tick.
+    for (int spin = 0; spin < 64; ++spin) {
         const uint8_t data = ReadPortByte(port);
-        const bool flagState = (data & flags) != 0;
-        if (flagState == onoff) return true;
-        Sleep(10);
+        if (!(onoff && data == 0xFF)) {
+            const bool flagState = (data & flags) != 0;
+            if (flagState == onoff) return true;
+        }
+        YieldProcessor();
+    }
+
+    const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(timeoutMs);
+    for (;;) {
+        const uint8_t data = ReadPortByte(port);
+        if (!(onoff && data == 0xFF)) {
+            const bool flagState = (data & flags) != 0;
+            if (flagState == onoff) return true;
+        }
+        if (GetTickCount64() >= deadline) break;
+        Sleep(1);
     }
 #else
     (void)port;
@@ -491,12 +531,11 @@ bool DynamicEcPortTransport::WaitForFlags(uint16_t port, uint8_t flags, bool ono
     return false;
 }
 
-bool DynamicEcPortTransport::ReadByteFromECUnlocked(int offset, uint8_t& outData) {
+bool DynamicEcPortTransport::PrepareEcTransactionUnlocked(bool allowFailover) {
     if (!available_) return false;
 
-    if (!WaitForFlags(ecCtrlPort_, kEcFlagIbf | kEcFlagObf, false, 1000)) {
-        if (allowPortFailover_) {
-            // Automatic Type1 <-> Type2 EC port failover for 2020-2026 X1/T/P platforms
+    if (!WaitForFlags(ecCtrlPort_, kEcFlagIbf, false, 1000)) {
+        if (allowFailover && allowPortFailover_) {
             if (ecCtrlPort_ == memMap_.cmdPort && memMap_.fallbackCmdPort != 0) {
                 ecCtrlPort_ = memMap_.fallbackCmdPort;
                 ecDataPort_ = memMap_.fallbackDataPort;
@@ -505,40 +544,102 @@ bool DynamicEcPortTransport::ReadByteFromECUnlocked(int offset, uint8_t& outData
                 ecDataPort_ = memMap_.dataPort;
             }
             char buf[96];
-            std::snprintf(buf, sizeof(buf), "EC WaitForFlags timeout; switching port pair to 0x%04X/0x%04X.", ecCtrlPort_, ecDataPort_);
+            std::snprintf(buf, sizeof(buf),
+                          "EC IBF wait timeout; switching port pair to 0x%04X/0x%04X.",
+                          ecCtrlPort_, ecDataPort_);
             EmitDebug(buf);
         } else {
-            EmitDebug("EC WaitForFlags timeout before read.");
+            EmitDebug("EC WaitForFlags(IBF==0) timeout before transaction.");
         }
         return false;
     }
 
+    // An unread OBF byte left by ACPIEC or an earlier SCI will keep OBF high until ecDataPort_
+    // is read; drain up to 8 stale bytes before issuing a fresh EC command.
+    for (int drain = 0; drain < 8; ++drain) {
+        const uint8_t status = ReadPortByte(ecCtrlPort_);
+        if (status == 0xFF) {
+            EmitDebug("EC control port returned 0xFF (unmapped/bus offline).");
+            return false;
+        }
+        if ((status & kEcFlagObf) == 0) break;
+        (void)ReadPortByte(ecDataPort_);
+#ifdef _WIN32
+        YieldProcessor();
+#endif
+    }
+
+    if (!WaitForFlags(ecCtrlPort_, kEcFlagIbf | kEcFlagObf, false, 250)) {
+        if (allowFailover && allowPortFailover_) {
+            if (ecCtrlPort_ == memMap_.cmdPort && memMap_.fallbackCmdPort != 0) {
+                ecCtrlPort_ = memMap_.fallbackCmdPort;
+                ecDataPort_ = memMap_.fallbackDataPort;
+            } else {
+                ecCtrlPort_ = memMap_.cmdPort;
+                ecDataPort_ = memMap_.dataPort;
+            }
+            char buf[96];
+            std::snprintf(buf, sizeof(buf),
+                          "EC OBF drain timeout; switching port pair to 0x%04X/0x%04X.",
+                          ecCtrlPort_, ecDataPort_);
+            EmitDebug(buf);
+        } else {
+            EmitDebug("EC WaitForFlags(IBF|OBF==0) timeout after stale OBF drain.");
+        }
+        return false;
+    }
+    return true;
+}
+
+bool DynamicEcPortTransport::ReadByteFromECUnlocked(int offset, uint8_t& outData) {
+    if (!available_ || offset < 0 || offset > 255) return false;
+
+    if (!PrepareEcTransactionUnlocked(true)) return false;
+
     if (!WritePortByte(ecCtrlPort_, kEcCmdRead)) return false;
-    if (!WaitForFlags(ecCtrlPort_, kEcFlagIbf, false, 1000)) return false;
+    if (!WaitForFlags(ecCtrlPort_, kEcFlagIbf, false, 1000)) {
+        EmitDebug("EC IBF wait timeout after read command (0x80).");
+        return false;
+    }
 
     if (!WritePortByte(ecDataPort_, static_cast<uint8_t>(offset))) return false;
-    if (!WaitForFlags(ecCtrlPort_, kEcFlagIbf, false, 1000)) return false;
+    if (!WaitForFlags(ecCtrlPort_, kEcFlagIbf, false, 1000)) {
+        EmitDebug("EC IBF wait timeout after read offset write.");
+        return false;
+    }
 
-    // Wait for OBF so the EC has placed the requested register byte in its output buffer.
-    WaitForFlags(ecCtrlPort_, kEcFlagObf, true, 250);
+    // Require OBF assertion before reading ecDataPort_; returning stale data on timeout masks errors.
+    if (!WaitForFlags(ecCtrlPort_, kEcFlagObf, true, 250)) {
+        EmitDebug("EC OBF wait timeout waiting for register value.");
+        return false;
+    }
 
     outData = ReadPortByte(ecDataPort_);
     return true;
 }
 
 bool DynamicEcPortTransport::WriteByteToECUnlocked(int offset, uint8_t data) {
-    if (!available_) return false;
+    if (!available_ || offset < 0 || offset > 255) return false;
 
-    if (!WaitForFlags(ecCtrlPort_, kEcFlagIbf | kEcFlagObf, false, 1000)) return false;
+    if (!PrepareEcTransactionUnlocked(false)) return false;
 
     if (!WritePortByte(ecCtrlPort_, kEcCmdWrite)) return false;
-    if (!WaitForFlags(ecCtrlPort_, kEcFlagIbf, false, 1000)) return false;
+    if (!WaitForFlags(ecCtrlPort_, kEcFlagIbf, false, 1000)) {
+        EmitDebug("EC IBF wait timeout after write command (0x81).");
+        return false;
+    }
 
     if (!WritePortByte(ecDataPort_, static_cast<uint8_t>(offset))) return false;
-    if (!WaitForFlags(ecCtrlPort_, kEcFlagIbf, false, 1000)) return false;
+    if (!WaitForFlags(ecCtrlPort_, kEcFlagIbf, false, 1000)) {
+        EmitDebug("EC IBF wait timeout after write offset.");
+        return false;
+    }
 
     if (!WritePortByte(ecDataPort_, data)) return false;
-    if (!WaitForFlags(ecCtrlPort_, kEcFlagIbf, false, 1000)) return false;
+    if (!WaitForFlags(ecCtrlPort_, kEcFlagIbf, false, 1000)) {
+        EmitDebug("EC IBF wait timeout after write data.");
+        return false;
+    }
 
     return true;
 }

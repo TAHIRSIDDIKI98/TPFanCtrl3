@@ -211,16 +211,36 @@ void MiniHudWindow::DiscardDeviceResources() {
 }
 
 void MiniHudWindow::StepAnimation() {
+    bool dirty = snap_.overheatAlert || snap_.emergencyActive;
+
     const float target1 = static_cast<float>(snap_.fan1Rpm);
     const float target2 = static_cast<float>(snap_.fan2Rpm);
-    animFan1Rpm_ += (target1 - animFan1Rpm_) * 0.20f;
-    animFan2Rpm_ += (target2 - animFan2Rpm_) * 0.20f;
-    if (std::fabs(target1 - animFan1Rpm_) < 3.0f) animFan1Rpm_ = target1;
-    if (std::fabs(target2 - animFan2Rpm_) < 3.0f) animFan2Rpm_ = target2;
+    if (std::fabs(target1 - animFan1Rpm_) >= 3.0f) {
+        animFan1Rpm_ += (target1 - animFan1Rpm_) * 0.20f;
+        dirty = true;
+    } else if (animFan1Rpm_ != target1) {
+        animFan1Rpm_ = target1;
+        dirty = true;
+    }
 
-    pulsePhase_ += 0.14f;
-    if (pulsePhase_ > 2.0f * kPi) pulsePhase_ -= 2.0f * kPi;
-    InvalidateRect(hwnd_, nullptr, FALSE);
+    if (std::fabs(target2 - animFan2Rpm_) >= 3.0f) {
+        animFan2Rpm_ += (target2 - animFan2Rpm_) * 0.20f;
+        dirty = true;
+    } else if (animFan2Rpm_ != target2) {
+        animFan2Rpm_ = target2;
+        dirty = true;
+    }
+
+    if (snap_.overheatAlert || snap_.emergencyActive) {
+        pulsePhase_ += 0.14f;
+        if (pulsePhase_ > 2.0f * kPi) pulsePhase_ -= 2.0f * kPi;
+    } else {
+        pulsePhase_ = 0.0f;
+    }
+
+    if (dirty && hwnd_ && IsWindowVisible(hwnd_)) {
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
 }
 
 void MiniHudWindow::DrawMiniArc(

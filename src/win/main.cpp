@@ -26,6 +26,7 @@
 #include "TrayIconHost.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cwctype>
 #include <fstream>
@@ -47,6 +48,19 @@ constexpr UINT_PTR kTimerIconId = 2;
 const GUID kGuidLidSwitchStateChange = {
     0xba3e0f4d, 0xb817, 0x4094, {0xa2, 0xd1, 0xd5, 0x63, 0x79, 0xe6, 0xa0, 0xf3}
 };
+
+std::atomic<tpfan::IEcTransport*> gCrashSafePhysicalTransport{nullptr};
+std::atomic<int> gCrashFanCount{1};
+
+LONG WINAPI EmergencyCrashRestoreBiosHandler(EXCEPTION_POINTERS*) {
+    if (auto* phys = gCrashSafePhysicalTransport.exchange(nullptr, std::memory_order_acq_rel)) {
+        phys->WriteFanLevel(0, 0x80);
+        if (gCrashFanCount.load(std::memory_order_acquire) >= 2) {
+            phys->WriteFanLevel(1, 0x80);
+        }
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
 
 std::string CurrentTimestampString() {
     SYSTEMTIME st{};
@@ -188,6 +202,7 @@ void InitTransportAndEngine(
          outConfig.transportPreference == tpfan::TransportTier::DirectEc) &&
         outModel.ecPortType != tpfan::EcPortType::WmiAcpiOnly) {
         auto ec = std::make_shared<tpfan::DynamicEcPortTransport>(outModel);
+        ec->SetUseTwr(outConfig.useTwr);
         ec->SetDebugSink([&logger](const std::string& msg) {
             EmitDebugTrace(&logger, msg);
         });
@@ -315,6 +330,9 @@ void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
     std::unique_ptr<tpfan::SmartCurveEngine> engine;
 
     InitTransportAndEngine(gSvc.debugMode, config, model, transport, engine, logger);
+    gCrashFanCount.store(model.fanCount, std::memory_order_release);
+    gCrashSafePhysicalTransport.store(transport.get(), std::memory_order_release);
+    SetUnhandledExceptionFilter(EmergencyCrashRestoreBiosHandler);
     if (engine->SetPowerSource(DetectAcPowerOnline(), model)) {
         config = engine->Config();
     }
@@ -347,6 +365,7 @@ void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
     {
         std::lock_guard<std::mutex> lock(gSvc.runtimeMutex);
         EmitDebugTrace(&logger, "Windows Service stopping -> restoring BIOS (0x80) control.");
+        gCrashSafePhysicalTransport.store(nullptr, std::memory_order_release);
         if (transport) {
             transport->WriteFanLevel(0, 0x80);
             if (model.fanCount >= 2) {
@@ -465,6 +484,7 @@ struct AppRuntime {
     void SafeShutdown() {
         if (shutdownDone) return;
         shutdownDone = true;
+        gCrashSafePhysicalTransport.store(nullptr, std::memory_order_release);
         if (transport) {
             transport->WriteFanLevel(0, 0x80);
             if (model.fanCount >= 2) {
@@ -548,6 +568,15 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     if (app->model.fanCount >= 2) {
                         app->transport->WriteFanLevel(1, 0x80);
                     }
+                }
+                if (app->realTransport && app->realTransport != app->transport) {
+                    app->realTransport->WriteFanLevel(0, 0x80);
+                    if (app->model.fanCount >= 2) {
+                        app->realTransport->WriteFanLevel(1, 0x80);
+                    }
+                }
+                if (app->engine) {
+                    FlushEngineLogsToDisk(*app->engine, app->logger, app->config);
                 }
                 EmitDebugTrace(&app->logger, "Desktop PBT_APMSUSPEND -> restored BIOS (0x80) control.");
             } else if (wp == PBT_APMRESUMEAUTOMATIC || wp == PBT_APMRESUMESUSPEND) {
@@ -748,6 +777,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR cmdLine, int) {
     app.hInstance = hInstance;
     InitTransportAndEngine(debugMode, app.config, app.model, app.transport, app.engine, app.logger);
     app.realTransport = app.transport;
+    gCrashFanCount.store(app.model.fanCount, std::memory_order_release);
+    gCrashSafePhysicalTransport.store(app.realTransport.get(), std::memory_order_release);
+    SetUnhandledExceptionFilter(EmergencyCrashRestoreBiosHandler);
     if (auto virtPtr = std::dynamic_pointer_cast<tpfan::VirtualEcTransport>(app.transport)) {
         app.sandboxTransport = virtPtr;
         app.engine->SetSandboxWorkloadState(
@@ -901,6 +933,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR cmdLine, int) {
                 app.engine->SetMode(app.engine->Snapshot().currentMode);
             }
         }
+        app.engine->ResetPeaks();
         app.engine->StepCycle(CurrentTimestampString());
         app.SyncAllViews();
     };
@@ -999,6 +1032,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR cmdLine, int) {
     cb.onApplyModelPreset = [&](const std::string& modelId, tpfan::ThermalProfileKind prof) {
         if (const auto* m = tpfan::ModelDatabase::FindById(modelId)) {
             app.model = *m;
+            gCrashFanCount.store(app.model.fanCount, std::memory_order_release);
             tpfan::ModelDatabase::ApplyModelPreset(app.config, app.model, prof);
             if (app.sandboxTransport) {
                 app.sandboxTransport->SetModelProfile(app.model);
@@ -1055,6 +1089,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR cmdLine, int) {
     };
     cb.onRequestExit = [&]() {
         app.SafeShutdown();
+    };
+    cb.onFlushFrameBudgetLogs = [&](const std::vector<std::string>& lines) {
+        app.logger.AppendFrameBudgetLogs(lines);
     };
 
     app.modernWnd.Create(hInstance, cb, app.config.stayOnTop);

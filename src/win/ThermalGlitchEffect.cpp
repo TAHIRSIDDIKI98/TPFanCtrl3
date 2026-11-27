@@ -6,8 +6,6 @@
 #include <climits>
 #include <cstring>
 
-#pragma comment(lib, "d3dcompiler.lib")
-
 namespace tpfan {
 
 namespace {
@@ -162,6 +160,23 @@ public:
         if (!effectContext || !transformGraph) return E_INVALIDARG;
 
         if (!effectContext->IsShaderLoaded(kGuidThermalGlitchShader)) {
+            using D3DCompileFn = HRESULT(WINAPI*)(
+                LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO*, ID3DInclude*,
+                LPCSTR, LPCSTR, UINT, UINT, ID3DBlob**, ID3DBlob**);
+            HMODULE hCompiler = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+            if (!hCompiler) {
+                hCompiler = LoadLibraryW(L"d3dcompiler_47.dll");
+            }
+            if (!hCompiler) {
+                OutputDebugStringA("[TPFanCtrl3] d3dcompiler_47.dll absent; running HUD without glitch shader.\n");
+                return HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
+            }
+            auto compileFn = reinterpret_cast<D3DCompileFn>(GetProcAddress(hCompiler, "D3DCompile"));
+            if (!compileFn) {
+                FreeLibrary(hCompiler);
+                return E_FAIL;
+            }
+
             auto reportCompileFailure = [](const char* profile, ID3DBlob* err) {
                 if (!err) return;
                 OutputDebugStringA("[TPFanCtrl3] D3DCompile ");
@@ -172,7 +187,7 @@ public:
 
             ID3DBlob* psBlob = nullptr;
             ID3DBlob* errBlob = nullptr;
-            HRESULT hr = D3DCompile(
+            HRESULT hr = compileFn(
                 kThermalGlitchHlsl,
                 sizeof(kThermalGlitchHlsl) - 1,
                 "ThermalGlitch.hlsl",
@@ -187,8 +202,8 @@ public:
             if (FAILED(hr) || !psBlob) {
                 reportCompileFailure("ps_4_0", errBlob);
                 if (errBlob) { errBlob->Release(); errBlob = nullptr; }
-                if (psBlob) psBlob->Release();
-                hr = D3DCompile(
+                if (psBlob) { psBlob->Release(); psBlob = nullptr; }
+                hr = compileFn(
                     kThermalGlitchHlsl,
                     sizeof(kThermalGlitchHlsl) - 1,
                     "ThermalGlitch.hlsl",
@@ -204,7 +219,8 @@ public:
             if (FAILED(hr) || !psBlob) {
                 reportCompileFailure("ps_4_0_level_9_3", errBlob);
                 if (errBlob) { errBlob->Release(); errBlob = nullptr; }
-                if (psBlob) psBlob->Release();
+                if (psBlob) { psBlob->Release(); psBlob = nullptr; }
+                FreeLibrary(hCompiler);
                 return FAILED(hr) ? hr : E_FAIL;
             }
             if (errBlob) { errBlob->Release(); errBlob = nullptr; }
@@ -214,6 +230,7 @@ public:
                 static_cast<const BYTE*>(psBlob->GetBufferPointer()),
                 static_cast<UINT32>(psBlob->GetBufferSize()));
             psBlob->Release();
+            FreeLibrary(hCompiler);
             if (FAILED(hr)) return hr;
         }
 
