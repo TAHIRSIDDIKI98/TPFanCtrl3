@@ -11,8 +11,22 @@
 #include <iostream>
 #include <memory>
 #include <sstream>
+#include <string_view>
+#include <utility>
 
 using namespace tpfan;
+
+// Compile-time C++26 constexpr verification of EC tachometer math & discrete stops
+static_assert(DecodeTachometerRpm(0xE8, 0x03, 0) == 1000);
+static_assert(DecodeTachometerRpm(0xFF, 0x7F, 3450) == 3450);
+static_assert(SnapToDiscreteFanStop(5) == 5);
+static_assert(SnapToDiscreteFanStop(55) == 64);
+static_assert(SnapToDiscreteFanStop(128) == 128);
+static_assert(StepDiscreteFanStop(7, +1) == 64);
+static_assert(StepDiscreteFanStop(64, +1) == 128);
+static_assert(StepDiscreteFanStop(128, -1) == 64);
+static_assert(std::string_view(SeriesToString(ThinkPadSeries::T)) == "T");
+static_assert(std::to_underlying(FanMode::Smart) == 2);
 
 namespace {
 
@@ -52,6 +66,12 @@ void TestModelDatabaseCoverage() {
 
     const auto& z16 = ModelDatabase::DetectFromSmbios("ThinkPad Z16 Gen 2", "21JX", CpuArchitecture::AmdRyzen);
     assert(z16.id == "z16-gen1-2-amd");
+
+    const auto& t14Intel = ModelDatabase::DetectFromSmbios("ThinkPad T14 Gen 1", "20S0002AUS", CpuArchitecture::IntelCore);
+    assert(t14Intel.id == "t14-t14s-gen1-4-intel");
+
+    const auto& t14Amd = ModelDatabase::DetectFromSmbios("ThinkPad T14 Gen 1", "20UD0013US", CpuArchitecture::AmdRyzen);
+    assert(t14Amd.id == "t14-t14s-gen1-6-amd");
 }
 
 void TestEcMemoryMapsAndDiscreteStops() {
@@ -196,9 +216,9 @@ void TestIndependentDualFanSlidersAndHistory() {
 
     // ToggleIgnoreSensor adds and removes cleanly
     const std::string added = engine.ToggleIgnoreSensor("gpu");
-    assert(added.find("gpu") != std::string::npos);
+    assert(added.contains("gpu"));
     const std::string removed = engine.ToggleIgnoreSensor("gpu");
-    assert(removed.find("gpu") == std::string::npos);
+    assert(!removed.contains("gpu"));
 
     // Rolling 60-sample sparkline ring buffer cap
     for (int i = 0; i < 70; ++i) {
@@ -239,7 +259,7 @@ void TestFileLoggerPersistenceAndRotation() {
         std::ifstream csvIn(logger.CsvFilePath());
         std::string firstLine;
         std::getline(csvIn, firstLine);
-        assert(firstLine.rfind("Timestamp;", 0) == 0);
+        assert(firstLine.starts_with("Timestamp;"));
     }
 
     fs::remove_all(tmpDir, ec);
@@ -520,6 +540,6 @@ int main() {
     TestAutoPowerSwitchingAndIniRoundTrip();
     TestEmergencyProtocolAndGlitchTrigger();
     TestFahrenheitConversionAndSingleFanStallGuard();
-    std::cout << "All TPFanCtrl3 C++20 core unit tests passed.\n";
+    std::cout << "All TPFanCtrl3 C++26 core unit tests passed.\n";
     return 0;
 }

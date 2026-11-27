@@ -6,6 +6,7 @@
 #include <array>
 #include <cctype>
 #include <cstdio>
+#include <ranges>
 #include <sstream>
 
 namespace tpfan {
@@ -17,7 +18,7 @@ constexpr std::array<uint8_t, 12> kSensorAddresses = {
 };
 
 std::string ToLower(std::string s) {
-    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
+    std::ranges::transform(s, s.begin(), [](unsigned char c) {
         return static_cast<char>(std::tolower(c));
     });
     return s;
@@ -26,9 +27,9 @@ std::string ToLower(std::string s) {
 bool IsIgnoredSensor(const std::string& ignoreCsv, const std::string& sensorName) {
     if (sensorName.empty() || ignoreCsv.empty()) return false;
     std::string paddedList = "|" + ToLower(ignoreCsv) + "|";
-    std::replace(paddedList.begin(), paddedList.end(), ',', '|');
+    std::ranges::replace(paddedList, ',', '|');
     const std::string needle = "|" + ToLower(sensorName) + "|";
-    return paddedList.find(needle) != std::string::npos;
+    return paddedList.contains(needle);
 }
 
 std::string FormatHexByte(uint8_t v) {

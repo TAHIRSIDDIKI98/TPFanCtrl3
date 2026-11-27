@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <ranges>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -24,7 +25,7 @@ namespace {
 
 #ifdef _WIN32
 std::string ToLower(std::string s) {
-    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
+    std::ranges::transform(s, s.begin(), [](unsigned char c) {
         return static_cast<char>(std::tolower(c));
     });
     return s;
@@ -74,15 +75,15 @@ HostHardwareInfo WinAcpiWmiTransport::DetectHostHardware() {
 
     const std::string brandLower = ToLower(info.cpuBrand);
     const std::string verLower = ToLower(info.smbiosVersion + " " + info.systemSku);
-    info.isThinkPad = (verLower.find("thinkpad") != std::string::npos);
+    info.isThinkPad = verLower.contains("thinkpad");
 
-    if (info.isArm64 || brandLower.find("snapdragon") != std::string::npos || brandLower.find("qualcomm") != std::string::npos) {
+    if (info.isArm64 || brandLower.contains("snapdragon") || brandLower.contains("qualcomm")) {
         info.cpuArch = CpuArchitecture::SnapdragonX;
-    } else if (brandLower.find("ryzen ai") != std::string::npos) {
+    } else if (brandLower.contains("ryzen ai")) {
         info.cpuArch = CpuArchitecture::AmdRyzenAI;
-    } else if (brandLower.find("amd") != std::string::npos || brandLower.find("ryzen") != std::string::npos) {
+    } else if (brandLower.contains("amd") || brandLower.contains("ryzen")) {
         info.cpuArch = CpuArchitecture::AmdRyzen;
-    } else if (brandLower.find("ultra") != std::string::npos) {
+    } else if (brandLower.contains("ultra")) {
         info.cpuArch = CpuArchitecture::IntelCoreUltra;
     } else {
         info.cpuArch = CpuArchitecture::IntelCore;

@@ -249,7 +249,7 @@ struct TelemetrySnapshot {
     std::vector<std::string> pendingCsvRows;
 };
 
-inline const char* SeriesToString(ThinkPadSeries s) {
+[[nodiscard]] constexpr const char* SeriesToString(ThinkPadSeries s) noexcept {
     switch (s) {
         case ThinkPadSeries::X1: return "X1";
         case ThinkPadSeries::T: return "T";
@@ -261,7 +261,7 @@ inline const char* SeriesToString(ThinkPadSeries s) {
     return "T";
 }
 
-inline const char* ArchToString(CpuArchitecture a) {
+[[nodiscard]] constexpr const char* ArchToString(CpuArchitecture a) noexcept {
     switch (a) {
         case CpuArchitecture::IntelCore: return "Intel Core";
         case CpuArchitecture::IntelCoreUltra: return "Intel Core Ultra";
@@ -272,7 +272,7 @@ inline const char* ArchToString(CpuArchitecture a) {
     return "Intel Core Ultra";
 }
 
-inline const char* ThermalProfileToString(ThermalProfileKind p) {
+[[nodiscard]] constexpr const char* ThermalProfileToString(ThermalProfileKind p) noexcept {
     switch (p) {
         case ThermalProfileKind::Whisper: return "Whisper";
         case ThermalProfileKind::Balanced: return "Balanced";
@@ -281,7 +281,7 @@ inline const char* ThermalProfileToString(ThermalProfileKind p) {
     return "Balanced";
 }
 
-inline const char* EcPortToString(EcPortType p) {
+[[nodiscard]] constexpr const char* EcPortToString(EcPortType p) noexcept {
     switch (p) {
         case EcPortType::Type1_1604: return "EC Type1 (0x1604/0x1600)";
         case EcPortType::Type2_66: return "EC Type2 (0x66/0x62)";

@@ -5,7 +5,7 @@
 **Zero-Dependency Native Windows 10/11 Fan Control, Dual-Fan Curve Editor & Thermal HUD for Modern Lenovo ThinkPads**
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20(x64%20%26%20ARM64)-00F0FF?style=for-the-badge&logo=windows&logoColor=black)](#supported-20202026-thinkpad-matrix)
-[![C++20](https://img.shields.io/badge/Engine-Native%20C%2B%2B20%20%2B%20Direct2D-FF2A3C?style=for-the-badge&logo=cplusplus&logoColor=white)](#building-from-source)
+[![C++26](https://img.shields.io/badge/Engine-Native%20C%2B%2B26%20%2B%20Direct2D-FF2A3C?style=for-the-badge&logo=cplusplus&logoColor=white)](#building-from-source)
 [![Security](https://img.shields.io/badge/HVCI%20%2F%20Core%20Isolation-PawnIO%20%26%20WMI%20Safe-00FF9F?style=for-the-badge)](#tiered-hvci-safe-hardware-architecture)
 [![Dependencies](https://img.shields.io/badge/External%20Deps-Zero%20(Single%20.EXE)-FCEE0A?style=for-the-badge)](#why-tpfanctrl3)
 [![License](https://img.shields.io/badge/License-Unlicense-1F2B3D?style=for-the-badge)](LICENSE)
@@ -18,7 +18,7 @@
 
 ## Why TPFanCtrl3?
 
-Classic `TPFanControl` / `TPFanCtrl2` utilities stopped short of modern 2020–2026 ThinkPad hardware, Windows 11 Memory Integrity (HVCI), Snapdragon X ARM64 laptops, and split CPU/GPU workstation cooling. **TPFanCtrl3** is a ground-up native **C++20 + Direct2D** upgrade delivered as a **single self-contained executable (`TPFanCtrl3.exe`)** with zero external DLL requirements:
+Classic `TPFanControl` / `TPFanCtrl2` utilities stopped short of modern 2020–2026 ThinkPad hardware, Windows 11 Memory Integrity (HVCI), Snapdragon X ARM64 laptops, and split CPU/GPU workstation cooling. **TPFanCtrl3** is a ground-up native **C++26 + Direct2D** upgrade delivered as a **single self-contained executable (`TPFanCtrl3.exe`)** with zero external DLL requirements:
 
 - **Full 2020–2026 ThinkPad Fleet Support**: Embedded SMBIOS auto-detection and tailored Whisper / Balanced / Performance acoustic profiles (`dBA`-calibrated) across `X1`, `T`, `P`, `Z`, `L`, and `E` series ThinkPads.
 - **60fps Cyberpunk Direct2D HUD, Mini-HUD & Classic Toggle**: GPU-accelerated dark console (`ID2D1DeviceContext` + DXGI swap chain) featuring **smooth 60fps glowing radial arc tachometers** with Peak-RPM reticle ticks and crimson redline shifts, an always-on-top **Compact Floating Mini-HUD** overlay, a **flickering neon-red Emergency Protocol** overlay with auto-scrolling fault logs, a **Direct2D HLSL screen-space glitch pixel shader** triggered at high thermal thresholds, and a **1-click live switch** to the classic Win32 dialog (`Standard` & `SlimDialog`).
@@ -83,7 +83,7 @@ Existing `TPFanControl.ini` files load directly with zero migration needed. Lega
 
 ## Building from Source (Zero External Packages Required)
 
-No NuGet packages, `vcpkg` manifests, or external SDKs are needed—only standard Windows 10/11 SDK headers and Visual Studio 2022 (`v143` C++20 toolset).
+No NuGet packages, `vcpkg` manifests, or external SDKs are needed—only standard Windows 10/11 SDK headers and Visual Studio 2022 (`v143` 17.10+) or Visual Studio 2026 with **C++26** (`/std:c++latest` + `/Zc:__cplusplus`) and **CMake 3.25+**.
 
 ### Visual Studio 2022 / MSBuild (`x64` & `ARM64`)
 ```powershell
@@ -98,6 +98,12 @@ cmake --preset x64-release
 cmake --build --preset x64-release
 ctest --test-dir build/x64 -C Release --output-on-failure
 ```
+
+### Windows 11 & ThinkPad T14 Gen 1 Validation Docs
+- [MASTERPROMPT.md](MASTERPROMPT.md) — Step-by-step Windows 11 handover constitution & 7-phase checklist
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Complete codebase, EC register map & Direct2D shader blueprint
+- [docs/BUILD_AND_TEST_WINDOWS.md](docs/BUILD_AND_TEST_WINDOWS.md) — MSVC `/W4` build playbook, `/MT` binary checks & fix recipes
+- [docs/T14_GEN1_HARDWARE_VALIDATION.md](docs/T14_GEN1_HARDWARE_VALIDATION.md) — Real-hardware ThinkPad T14 Gen 1 safety & verification guide
 
 ---
 

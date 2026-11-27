@@ -5,6 +5,7 @@
 #include <cctype>
 #include <cmath>
 #include <optional>
+#include <ranges>
 #include <sstream>
 
 namespace tpfan {
@@ -20,7 +21,7 @@ std::string Trim(const std::string& s) {
 }
 
 std::string ToLower(std::string s) {
-    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
+    std::ranges::transform(s, s.begin(), [](unsigned char c) {
         return static_cast<char>(std::tolower(c));
     });
     return s;
@@ -312,14 +313,14 @@ AppConfig IniConfig::Parse(const std::string& iniText) {
             if (!ParseIntList(val).empty()) cfg.fan2SmartLevels1.push_back(ParseLevelLine(val));
         } else if (keyLower == "fan2level2") {
             if (!ParseIntList(val).empty()) cfg.fan2SmartLevels2.push_back(ParseLevelLine(val));
-        } else if (keyLower.rfind("sensorname", 0) == 0) {
+        } else if (keyLower.starts_with("sensorname")) {
             try {
                 int idx = std::stoi(keyLower.substr(10)) - 1;
                 if (idx >= 0 && idx < 12 && !val.empty()) {
                     cfg.sensorNames[static_cast<size_t>(idx)] = val.substr(0, 3);
                 }
             } catch (...) {}
-        } else if (keyLower.rfind("sensoroffset", 0) == 0) {
+        } else if (keyLower.starts_with("sensoroffset")) {
             try {
                 int idx = std::stoi(keyLower.substr(12)) - 1;
                 auto nums = ParseIntList(val);
@@ -527,7 +528,7 @@ ValidationReport IniConfig::Validate(const AppConfig& config, const ThinkPadMode
     }
 
     const std::string ignoredLower = ToLower(config.ignoreSensors);
-    if (ignoredLower.find("cpu") != std::string::npos || ignoredLower.find("gpu") != std::string::npos) {
+    if (ignoredLower.contains("cpu") || ignoredLower.contains("gpu")) {
         report.issues.push_back({
             ValidationSeverity::Warning,
             "CRITICAL_SENSOR_IGNORED",

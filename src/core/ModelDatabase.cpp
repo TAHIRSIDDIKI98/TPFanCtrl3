@@ -3,13 +3,14 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <ranges>
 
 namespace tpfan {
 
 namespace {
 
 std::string ToLower(std::string s) {
-    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
+    std::ranges::transform(s, s.begin(), [](unsigned char c) {
         return static_cast<char>(std::tolower(c));
     });
     return s;
@@ -115,7 +116,7 @@ const std::vector<ThinkPadModelProfile>& ModelDatabase::AllModels() {
             "ThinkPad T14 / T14s Gen 1–4 (Intel)",
             2020, 2023,
             "Gen 1 (2020), Gen 2 (2021), Gen 3 (2022), Gen 4 (2023)",
-            {"t14 gen 1", "t14 gen 2", "t14 gen 3", "t14 gen 4", "t14s gen 1", "t14s gen 2", "t14s gen 3", "t14s gen 4"},
+            {"t14 gen 1", "t14 gen 2", "t14 gen 3", "t14 gen 4", "t14s gen 1", "t14s gen 2", "t14s gen 3", "t14s gen 4", "20s0", "20s1", "20s2", "20s3"},
             CpuArchitecture::IntelCore,
             EcPortType::Type1_1604,
             1, false, false, 4700, 0,
@@ -153,7 +154,7 @@ const std::vector<ThinkPadModelProfile>& ModelDatabase::AllModels() {
             "ThinkPad T14 / T14s Gen 1–6 (AMD Ryzen)",
             2020, 2026,
             "Gen 1–4 Ryzen PRO (2020–2023), Gen 5–6 Ryzen AI PRO (2024–2026)",
-            {"t14 gen 1 amd", "t14 gen 2 amd", "t14 gen 3 amd", "t14 gen 4 amd", "t14 gen 5 amd", "t14 gen 6 amd", "t14s", "ryzen"},
+            {"t14 gen 1", "t14 gen 1 amd", "t14 gen 2 amd", "t14 gen 3 amd", "t14 gen 4 amd", "t14 gen 5 amd", "t14 gen 6 amd", "t14s", "ryzen", "20ud", "20ue"},
             CpuArchitecture::AmdRyzenAI,
             EcPortType::Type1_1604,
             1, false, false, 4800, 0,
@@ -396,15 +397,23 @@ const ThinkPadModelProfile& ModelDatabase::DetectFromSmbios(
     int bestScore = -1;
     const ThinkPadModelProfile* best = &DefaultModel();
 
+    const bool detIntel = (detectedArch == CpuArchitecture::IntelCore || detectedArch == CpuArchitecture::IntelCoreUltra);
+    const bool detAmd = (detectedArch == CpuArchitecture::AmdRyzen || detectedArch == CpuArchitecture::AmdRyzenAI);
+
     for (const auto& m : AllModels()) {
         int score = 0;
         for (const auto& tok : m.smbiosTokens) {
-            if (!tok.empty() && haystack.find(tok) != std::string::npos) {
+            if (!tok.empty() && haystack.contains(tok)) {
                 score += static_cast<int>(tok.size()) * 10;
             }
         }
+        const bool modIntel = (m.cpuArch == CpuArchitecture::IntelCore || m.cpuArch == CpuArchitecture::IntelCoreUltra);
+        const bool modAmd = (m.cpuArch == CpuArchitecture::AmdRyzen || m.cpuArch == CpuArchitecture::AmdRyzenAI);
+        if ((detIntel && modIntel) || (detAmd && modAmd)) {
+            score += 25;
+        }
         if (m.cpuArch == detectedArch) {
-            score += 5;
+            score += 10;
         }
         if (detectedArch == CpuArchitecture::SnapdragonX && m.cpuArch == CpuArchitecture::SnapdragonX) {
             score += 50;
@@ -438,7 +447,7 @@ std::vector<const ThinkPadModelProfile*> ModelDatabase::FilterModels(
         }
         if (!q.empty()) {
             const std::string text = ToLower(m.modelName + " " + m.generations + " " + m.notes + " " + ArchToString(m.cpuArch));
-            if (text.find(q) == std::string::npos) continue;
+            if (!text.contains(q)) continue;
         }
         result.push_back(&m);
     }

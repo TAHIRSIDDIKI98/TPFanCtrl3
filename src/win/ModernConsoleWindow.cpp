@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <sstream>
+#include <utility>
 
 #ifdef _WIN32
 #include <dwmapi.h>
@@ -1388,8 +1389,8 @@ void ModernConsoleWindow::Render() {
         rt_->SetTransform(D2D1::Matrix3x2F::Identity());
         rt_->Clear(HexColor(0x07080D));
         glitchEffect_->SetInput(0, sceneBitmap_);
-        glitchEffect_->SetValue(static_cast<UINT32>(ThermalGlitchProp::Time), glitchClockSec_);
-        glitchEffect_->SetValue(static_cast<UINT32>(ThermalGlitchProp::Intensity), glitchBurstIntensity_);
+        glitchEffect_->SetValue(std::to_underlying(ThermalGlitchProp::Time), glitchClockSec_);
+        glitchEffect_->SetValue(std::to_underlying(ThermalGlitchProp::Intensity), glitchBurstIntensity_);
         rt_->DrawImage(glitchEffect_);
     }
 

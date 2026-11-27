@@ -68,33 +68,6 @@ EcMemoryMap GetMemoryMapForProfile(const ThinkPadModelProfile& profile) {
     return map;
 }
 
-int DecodeTachometerRpm(uint8_t lowByte, uint8_t highByte, int lastValidRpm, int glitchThreshold) {
-    const int rpm = (static_cast<int>(highByte) << 8) | static_cast<int>(lowByte);
-    if (rpm > glitchThreshold) {
-        return std::max(0, lastValidRpm);
-    }
-    return rpm;
-}
-
-int SnapToDiscreteFanStop(int rawLevel) {
-    if (rawLevel >= 96) return 128;
-    if (rawLevel >= 32) return 64;
-    return std::clamp(rawLevel, 0, 7);
-}
-
-int StepDiscreteFanStop(int currentLevel, int delta) {
-    const int snapped = SnapToDiscreteFanStop(currentLevel);
-    size_t idx = 0;
-    for (size_t i = 0; i < kDiscreteFanStops.size(); ++i) {
-        if (kDiscreteFanStops[i] == snapped) {
-            idx = i;
-            break;
-        }
-    }
-    const int nextIdx = std::clamp(static_cast<int>(idx) + delta, 0, static_cast<int>(kDiscreteFanStops.size()) - 1);
-    return kDiscreteFanStops[static_cast<size_t>(nextIdx)];
-}
-
 std::string FormatFanStopLabel(int level) {
     if (level == 128) return "BIOS";
     if (level == 64) return "MAX64";
