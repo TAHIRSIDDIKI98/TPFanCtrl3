@@ -21,6 +21,18 @@
 
 Want to test **TPFanCtrl3** curves, `TPFanControl.ini` configs, dual-fan profiles, and fault-handling flows directly in a browser—even on macOS, Linux, or before flashing a `TPFanControl.ini` onto your ThinkPad? This repository includes a **full interactive TypeScript + React web simulation** mirroring the C++26 `SmartCurveEngine`, `ModelDatabase`, `IniConfig`, and `VirtualEcTransport`:
 
+<div align="center">
+
+![TPFanCtrl3 Interactive Web Console — Dual Tachometers, Spectrum Heatmap & Step Curve Editor](docs/screenshots/tpfanctrl3-web-console.png)
+
+*Main **Curves** Console: Live 60fps dual radial tachometers (`0x31` split), 12-sensor spectrum heatmap with `↑XX°` peak-hold & inline offsets, and draggable step-curve editor.*
+
+![TPFanCtrl3 EC Diagnostics & Thermal Workload Fault Simulator](docs/screenshots/tpfanctrl3-ec-diagnostics.png)
+
+***EC Diagnostics & Sim** Tab: Real-time hex register readout (`0x2F`, `0x31`, `0x84–0x85`, `0x78–0xC3`), `UseTWR` toggle, workload sliders, and safety fault injection.*
+
+</div>
+
 ### Quick Launch (Browser Console on Port 3000)
 
 ```bash
