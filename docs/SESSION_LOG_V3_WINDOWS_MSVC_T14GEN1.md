@@ -511,6 +511,33 @@ Hypotheses for the next agent (in order of likelihood):
 Do **not** "fix" this by loosening the validation, by synthesising RPM, or by removing the
 fallback.
 
+### 7.5 Root cause found & code fix applied (pending Windows MSVC rebuild & T14 Gen 1 re-test)
+
+Inspection of `DynamicEcPortTransport.cpp` against the PawnIO module signature recorded in
+section 7.2 revealed **why every EC register returned the exact same stale byte**:
+
+1. **Bug in `WritePortByte` (`inArgs[1]` overwrote `val` with `1ULL`)**:
+   - Section 7.2 switched `pawnReadInCount_` to `1` and `pawnWriteInCount_` to `2` for
+     `ioctl_pio_write(port, value)`.
+   - However, `WritePortByte` still built `uint64_t inArgs[3] = {port, 1ULL, val};` and
+     passed `pawnWriteInCount_` (`2`), which truncated `inArgs[2]` (`val`) and wrote **`0x01`**
+     instead of `kEcCmdRead` (`0x80`) or `offset` on **every** `WritePortByte` call.
+2. **`ecMutex_` (`Global\Access_EC`) was created *after* the live probe**:
+   - In `TryInitPawnIO()`, `ReadByteFromEC` ran on lines 208–210 while `ecMutex_` was still
+     `nullptr` (it was created on line 247 only *after* a module passed).
+3. **Cross-port failover during PawnIO runtime**:
+   - A single `WaitForFlags` timeout in `ReadByteFromEC` would toggle `ecCtrlPort_` between
+     `0x1604` and `0x66`, even though a verified PawnIO module only permits its own port pair.
+
+Fixes applied in `src/hal/DynamicEcPortTransport.hpp` & `.cpp` (not yet compiled with MSVC
+or executed on the physical T14 Gen 1):
+- `WritePortByte` now passes `{port, val}` when `pawnWriteInCount_ == 2` (and `{port, 1ULL, val}`
+  for legacy 3-argument modules), returns `bool`, and fails fast on negative `pawnExec_` status.
+- `ecMutex_` (`Global\Access_EC`) is created **before** the PawnIO candidate probe loop (and
+  cleaned up if no candidate verifies).
+- `allowPortFailover_` is `false` for PawnIO (each module is already bound to its permitted port
+  pair) and `true` for TVicPort.
+
 ---
 
 ## 8. Verification matrix (what is proven on this laptop)
@@ -541,9 +568,14 @@ fallback.
 
 ## 9. Open defects / remaining work
 
-### O-1 (blocker) — EC read transaction returns one repeated byte
-See section 7.4. Blocks real RPM, manual L0–L7/0x40 control, direct-EC BIOS handoff, lid
-close, suspend/resume and AC/BAT switching under direct EC.
+### O-1 (blocker — code fix applied, pending Windows build & T14 Gen 1 re-test) — EC read transaction returns one repeated byte
+Root cause identified in `DynamicEcPortTransport::WritePortByte` (section 7.5): for 2-arg
+`ioctl_pio_write(port, value)`, `inArgs[1]` was hardcoded to `1ULL` and `val` (`inArgs[2]`) was
+dropped, so neither `0x80` (`kEcCmdRead`) nor the register `offset` was ever written to the EC
+ports; `ecMutex_` (`Global\Access_EC`) was also created after the probe. Code fix applied in
+`src/hal/DynamicEcPortTransport.hpp` & `.cpp`; **must still be rebuilt with MSVC and re-tested
+elevated on the ThinkPad T14 Gen 1**. Blocks real RPM, manual L0–L7/0x40 control, direct-EC BIOS
+handoff, lid close, suspend/resume and AC/BAT switching under direct EC until verified on hardware.
 
 ### O-2 — Tachometer maximum is 4700, user reports 6666 RPM
 `src/core/ModelDatabase.cpp`, profile `t14-t14s-gen1-4-intel`: `1, false, false, 4700, 0`.
@@ -601,8 +633,8 @@ Stop-Service TPFanCtrl3      -> Status: Stopped
 | `src/core/Types.hpp` | `EcRawState::rpmValid` ("no tachometer" state) |
 | `src/core/SmartCurveEngine.cpp` | stall detection gated on `raw.rpmValid` |
 | `src/hal/WinAcpiWmiTransport.cpp` | removed hardcoded 46 °C and synthesised RPM; invalid read on 0 zones; `rpmValid=false` |
-| `src/hal/DynamicEcPortTransport.hpp` | PawnIO ioctl arity members; `Access_EC` mutex handle |
-| `src/hal/DynamicEcPortTransport.cpp` | correct ioctl arity + fallback; per-candidate executor; module↔port-pair probing with live-telemetry validation; OBF wait; `Access_EC` guard; per-read debug trace |
+| `src/hal/DynamicEcPortTransport.hpp` | PawnIO ioctl arity members; `Access_EC` mutex handle; `bool WritePortByte` + `allowPortFailover_` |
+| `src/hal/DynamicEcPortTransport.cpp` | correct ioctl arity + fallback; per-candidate executor; module↔port-pair probing with live-telemetry validation; OBF wait; `Access_EC` guard created before probe; fixed 2-arg `WritePortByte(port, val)`; PawnIO port-pair lock (`allowPortFailover_`); per-read debug trace |
 | `src/win/ModernConsoleWindow.cpp` | `DrawTextW` under `UNICODE` (documented); `drawButton` argument fix; `LONG`/`int` casts; manifest/link unaffected |
 | `src/win/MiniHudWindow.cpp` | `DrawTextW` under `UNICODE` (documented) |
 | `src/win/ThermalGlitchEffect.cpp` | capture and emit `D3DCompile` `errorBlob` (both profiles) |

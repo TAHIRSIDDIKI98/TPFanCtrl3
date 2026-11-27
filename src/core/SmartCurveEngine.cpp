@@ -214,6 +214,8 @@ bool SmartCurveEngine::SetPowerSource(bool onAcPower, const ThinkPadModelProfile
     const auto savedFahr = config_.fahrenheit;
     const auto savedUi = config_.uiStyle;
     const auto savedTransport = config_.transportPreference;
+    const auto savedCriticalTemp = config_.criticalTempC;
+    const auto savedUseTwr = config_.useTwr;
 
     ModelDatabase::ApplyModelPreset(config_, model, targetProf);
     config_.sensorOffsets = savedOffsets;
@@ -226,6 +228,8 @@ bool SmartCurveEngine::SetPowerSource(bool onAcPower, const ThinkPadModelProfile
     config_.fahrenheit = savedFahr;
     config_.uiStyle = savedUi;
     config_.transportPreference = savedTransport;
+    config_.criticalTempC = savedCriticalTemp;
+    config_.useTwr = savedUseTwr;
 
     snapshot_.lastSmartLevel1 = -1;
     snapshot_.lastSmartLevel2 = -1;
@@ -263,7 +267,7 @@ void SmartCurveEngine::OnLidStateChanged(bool closed) {
         snapshot_.currentMode = FanMode::Bios;
         AppendLog("", "Lid closed detected -> switching to BIOS Mode (0x80).");
         WriteFanCommand("Lid close", 0, 0x80, "");
-        if (config_.dualFanIndependent || !snapshot_.manualFansLinked) {
+        if (fanCount_ >= 2 && (config_.dualFanIndependent || !snapshot_.manualFansLinked)) {
             WriteFanCommand("Lid close", 1, 0x80, "");
         }
     } else if (!closed && snapshot_.isLidClosed) {
@@ -372,25 +376,29 @@ bool SmartCurveEngine::StepCycle(const std::string& timestampStr) {
     EcRawState raw;
     if (!transport_->ReadTelemetry(raw) || !raw.valid) {
         snapshot_.readErrorCount++;
-        snapshot_.fanHardwareFailure = true;
-        snapshot_.emergencyActive = true;
-        snapshot_.emergencyReason = "EC TELEMETRY READ FAILURE (#" +
-                                    std::to_string(snapshot_.readErrorCount) + "/" +
-                                    std::to_string(config_.maxReadErrors) + ")";
-        AppendLog(timestampStr, "EC read error #" + std::to_string(snapshot_.readErrorCount));
-        AppendEmergencyLog(timestampStr, "EC-BUS FAULT: Telemetry read failed (#" +
-                                             std::to_string(snapshot_.readErrorCount) + ") — standby fail-safe armed");
+        const int emergencyErrThresh = std::min(3, std::max(1, config_.maxReadErrors));
+        AppendLog(timestampStr, "EC read error #" + std::to_string(snapshot_.readErrorCount) +
+                                    "/" + std::to_string(config_.maxReadErrors));
+        if (snapshot_.readErrorCount >= emergencyErrThresh) {
+            snapshot_.fanHardwareFailure = true;
+            snapshot_.emergencyActive = true;
+            snapshot_.emergencyReason = "EC TELEMETRY READ FAILURE (#" +
+                                        std::to_string(snapshot_.readErrorCount) + "/" +
+                                        std::to_string(config_.maxReadErrors) + ")";
+            AppendEmergencyLog(timestampStr, "EC-BUS FAULT: Telemetry read failed (#" +
+                                                 std::to_string(snapshot_.readErrorCount) + ") — standby fail-safe armed");
+            wasEmergencyActive_ = true;
+        }
         if (snapshot_.readErrorCount >= config_.maxReadErrors) {
             AppendLog(timestampStr, "MaxReadErrors reached -> reverting to BIOS mode (0x80).");
             AppendEmergencyLog(timestampStr, "EMERGENCY: MaxReadErrors exceeded -> forcing BIOS 0x80 recovery");
             snapshot_.currentMode = FanMode::Bios;
             WriteFanCommand("ErrorFailSafe", 0, 0x80, timestampStr);
-            if (config_.dualFanIndependent || !snapshot_.manualFansLinked) {
+            if (fanCount_ >= 2 && (config_.dualFanIndependent || !snapshot_.manualFansLinked)) {
                 WriteFanCommand("ErrorFailSafe", 1, 0x80, timestampStr);
             }
             snapshot_.readErrorCount = 0;
         }
-        wasEmergencyActive_ = true;
         return false;
     }
 
@@ -454,10 +462,8 @@ bool SmartCurveEngine::StepCycle(const std::string& timestampStr) {
     snapshot_.fan1TargetTempC = (config_.fan1SensorSource == "cpu" && cpuTemp > 0) ? cpuTemp : maxTemp;
     snapshot_.fan2TargetTempC = (config_.fan2SensorSource == "gpu" && gpuTemp > 0) ? gpuTemp : maxTemp;
 
-    const int manExitInternalC = ToInternalCelsius(config_.manModeExit, config_.fahrenheit);
     const int highWarnInternalC = ToInternalCelsius(config_.iconLevels[1], config_.fahrenheit);
-    const int redIconInternalC = ToInternalCelsius(config_.iconLevels[2], config_.fahrenheit);
-    const int criticalThreshC = std::min(manExitInternalC, redIconInternalC);
+    const int criticalThreshC = ToInternalCelsius(config_.criticalTempC, config_.fahrenheit);
 
     snapshot_.overheatAlert = (maxTemp > 0) && (maxTemp >= criticalThreshC);
     snapshot_.criticalThermalEvent = snapshot_.overheatAlert;
@@ -573,6 +579,31 @@ bool SmartCurveEngine::StepCycle(const std::string& timestampStr) {
     // Mode execution
     bool ok = true;
     const bool modeChanged = (snapshot_.previousMode != snapshot_.currentMode);
+    bool switchedFromManualToSmart = false;
+
+    if (snapshot_.currentMode == FanMode::Manual) {
+        if (modeChanged) {
+            AppendLog(timestampStr, "Change Mode -> Manual");
+        }
+        const int manExitC = ToInternalCelsius(config_.manModeExit, config_.fahrenheit);
+        if (maxTemp > manExitC) {
+            AppendLog(timestampStr, "ManModeExit (" + std::to_string(config_.manModeExit) + unitStr +
+                                        ") exceeded -> switching to Smart Mode immediately.");
+            snapshot_.currentMode = FanMode::Smart;
+            snapshot_.lastSmartLevel1 = -1;
+            snapshot_.lastSmartLevel2 = -1;
+            switchedFromManualToSmart = true;
+        } else {
+            if (static_cast<int>(snapshot_.fan1Ctrl) != snapshot_.manualSpeedFan1) {
+                ok = WriteFanCommand("Manual", 0, snapshot_.manualSpeedFan1, timestampStr);
+            }
+            const int targetFan2 = snapshot_.manualFansLinked ? snapshot_.manualSpeedFan1 : snapshot_.manualSpeedFan2;
+            if (fanCount_ >= 2 && (!snapshot_.manualFansLinked || config_.dualFanIndependent) &&
+                static_cast<int>(snapshot_.fan2Ctrl) != targetFan2) {
+                ok = WriteFanCommand("Manual-Fan2", 1, targetFan2, timestampStr) && ok;
+            }
+        }
+    }
 
     if (snapshot_.currentMode == FanMode::Bios) {
         if (modeChanged) {
@@ -581,11 +612,12 @@ bool SmartCurveEngine::StepCycle(const std::string& timestampStr) {
         if (snapshot_.fan1Ctrl != 0x80) {
             ok = WriteFanCommand("BIOS", 0, 0x80, timestampStr);
         }
-        if ((config_.dualFanIndependent || !snapshot_.manualFansLinked) && snapshot_.fan2Ctrl != 0x80) {
+        if (fanCount_ >= 2 && (config_.dualFanIndependent || !snapshot_.manualFansLinked) && snapshot_.fan2Ctrl != 0x80) {
             ok = WriteFanCommand("BIOS", 1, 0x80, timestampStr) && ok;
         }
     } else if (snapshot_.currentMode == FanMode::Smart) {
-        if (modeChanged) {
+        const bool smartJustEntered = modeChanged || switchedFromManualToSmart;
+        if (smartJustEntered) {
             AppendLog(timestampStr, std::string("Change Mode -> Smart (") +
                                         (snapshot_.smartProfileIndex == 0 ? config_.menuLabelSm1 : config_.menuLabelSm2) + ")");
         }
@@ -612,12 +644,12 @@ bool SmartCurveEngine::StepCycle(const std::string& timestampStr) {
             snapshot_.lastSmartLevel1,
             curve1,
             config_.lev64Norm,
-            modeChanged);
+            smartJustEntered);
         if (cmd1 >= 0) {
             ok = WriteFanCommand("Smart", 0, cmd1, timestampStr);
         }
 
-        if (config_.dualFanIndependent) {
+        if (fanCount_ >= 2 && config_.dualFanIndependent) {
             const auto curve2 = convertCurve(snapshot_.smartProfileIndex == 0 ? config_.fan2SmartLevels1 : config_.fan2SmartLevels2);
             const int cmd2 = EvaluateCurveStep(
                 snapshot_.fan2TargetTempC,
@@ -625,30 +657,9 @@ bool SmartCurveEngine::StepCycle(const std::string& timestampStr) {
                 snapshot_.lastSmartLevel2,
                 curve2,
                 config_.lev64Norm,
-                modeChanged);
+                smartJustEntered);
             if (cmd2 >= 0) {
                 ok = WriteFanCommand("Smart-Fan2", 1, cmd2, timestampStr) && ok;
-            }
-        }
-    } else if (snapshot_.currentMode == FanMode::Manual) {
-        if (modeChanged) {
-            AppendLog(timestampStr, "Change Mode -> Manual");
-        }
-        const int manExitC = ToInternalCelsius(config_.manModeExit, config_.fahrenheit);
-        if (maxTemp > manExitC) {
-            AppendLog(timestampStr, "ManModeExit (" + std::to_string(config_.manModeExit) + unitStr +
-                                        ") exceeded -> switching to Smart Mode.");
-            snapshot_.currentMode = FanMode::Smart;
-            snapshot_.lastSmartLevel1 = -1;
-            snapshot_.lastSmartLevel2 = -1;
-        } else {
-            if (static_cast<int>(snapshot_.fan1Ctrl) != snapshot_.manualSpeedFan1) {
-                ok = WriteFanCommand("Manual", 0, snapshot_.manualSpeedFan1, timestampStr);
-            }
-            const int targetFan2 = snapshot_.manualFansLinked ? snapshot_.manualSpeedFan1 : snapshot_.manualSpeedFan2;
-            if ((!snapshot_.manualFansLinked || config_.dualFanIndependent) &&
-                static_cast<int>(snapshot_.fan2Ctrl) != targetFan2) {
-                ok = WriteFanCommand("Manual-Fan2", 1, targetFan2, timestampStr) && ok;
             }
         }
     }

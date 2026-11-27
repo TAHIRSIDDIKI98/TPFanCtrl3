@@ -18,9 +18,9 @@ inline constexpr std::array<int, 10> kDiscreteFanStops = {0, 1, 2, 3, 4, 5, 6, 7
     uint8_t lowByte,
     uint8_t highByte,
     int lastValidRpm,
-    int glitchThreshold = 0x1FFF) noexcept {
+    int glitchThreshold = 0x3FFF) noexcept {
     const int rpm = (static_cast<int>(highByte) << 8) | static_cast<int>(lowByte);
-    if (rpm > glitchThreshold) {
+    if (rpm == 0xFFFF || rpm > glitchThreshold) {
         return std::max(0, lastValidRpm);
     }
     return rpm;

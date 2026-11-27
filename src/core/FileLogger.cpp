@@ -31,6 +31,10 @@ std::string FileLogger::CsvFilePath() const {
     return (fs::path(dir_) / "TPFanControl_csv.txt").string();
 }
 
+std::string FileLogger::FrameBudgetLogPath() const {
+    return (fs::path(dir_) / "TPFanCtrl3_frame_budget.log").string();
+}
+
 void FileLogger::RotateIfOversized(const std::string& path) {
     std::error_code ec;
     const auto sz = fs::file_size(path, ec);
@@ -81,6 +85,18 @@ void FileLogger::AppendCsvRows(const std::vector<std::string>& rows, bool logToC
     }
     for (const auto& row : rows) {
         ofs << row << "\r\n";
+    }
+}
+
+void FileLogger::AppendFrameBudgetLogs(const std::vector<std::string>& lines) {
+    if (lines.empty()) return;
+    std::lock_guard<std::mutex> lock(mtx_);
+    const std::string path = FrameBudgetLogPath();
+    RotateIfOversized(path);
+    std::ofstream ofs(path, std::ios::binary | std::ios::app);
+    if (!ofs) return;
+    for (const auto& line : lines) {
+        ofs << line << "\r\n";
     }
 }
 

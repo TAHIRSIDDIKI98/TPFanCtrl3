@@ -23,21 +23,55 @@ constexpr uint8_t kEcCmdRead = 0x80;
 constexpr uint8_t kEcCmdWrite = 0x81;
 
 #ifdef _WIN32
-// Holds the EC access mutant for the duration of one EC transaction so the ACPI EC driver
-// cannot interleave with a raw port handshake.
+// Holds the EC access mutants for the duration of one compound EC transaction so Windows'
+// ACPIEC.sys and other monitoring tools cannot interleave between 0x31/0x2F/0x84/0x85.
+// Never touches EC ports or calls ReleaseMutex when WaitForSingleObject times out or fails.
 class EcMutexGuard {
 public:
-    explicit EcMutexGuard(void* handle) : handle_(static_cast<HANDLE>(handle)) {
-        if (handle_) WaitForSingleObject(handle_, 2000);
+    EcMutexGuard(void* primary, void* legacy)
+        : primary_(static_cast<HANDLE>(primary)),
+          legacy_(static_cast<HANDLE>(legacy)) {
+        if (primary_) {
+            const DWORD res = WaitForSingleObject(primary_, 2000);
+            if (res == WAIT_OBJECT_0 || res == WAIT_ABANDONED) {
+                primaryHeld_ = true;
+            } else {
+                acquired_ = false;
+                return;
+            }
+        }
+        if (legacy_ && legacy_ != primary_) {
+            const DWORD res = WaitForSingleObject(legacy_, 2000);
+            if (res == WAIT_OBJECT_0 || res == WAIT_ABANDONED) {
+                legacyHeld_ = true;
+            } else {
+                if (primaryHeld_) {
+                    ReleaseMutex(primary_);
+                    primaryHeld_ = false;
+                }
+                acquired_ = false;
+                return;
+            }
+        }
+        acquired_ = true;
     }
+
     ~EcMutexGuard() {
-        if (handle_) ReleaseMutex(handle_);
+        if (legacyHeld_) ReleaseMutex(legacy_);
+        if (primaryHeld_) ReleaseMutex(primary_);
     }
+
+    bool Acquired() const noexcept { return acquired_; }
+
     EcMutexGuard(const EcMutexGuard&) = delete;
     EcMutexGuard& operator=(const EcMutexGuard&) = delete;
 
 private:
-    HANDLE handle_ = nullptr;
+    HANDLE primary_ = nullptr;
+    HANDLE legacy_ = nullptr;
+    bool primaryHeld_ = false;
+    bool legacyHeld_ = false;
+    bool acquired_ = false;
 };
 #endif
 
@@ -136,6 +170,15 @@ bool DynamicEcPortTransport::TryInitPawnIO() {
     const char* readCandidates[] = {"ioctl_pio_read", "ioctl_read_port"};
     const char* writeCandidates[] = {"ioctl_pio_write", "ioctl_write_port"};
 
+    // Create Global\Access_EC and legacy Access_Thinkpad_EC before probing so even the probe
+    // is serialized atomically with Windows' ACPI EC driver.
+    if (!ecMutex_) {
+        ecMutex_ = CreateMutexW(nullptr, FALSE, L"Global\\Access_EC");
+    }
+    if (!legacyEcMutex_) {
+        legacyEcMutex_ = CreateMutexW(nullptr, FALSE, L"Access_Thinkpad_EC");
+    }
+
     bool moduleVerified = false;
     std::string loadedModuleName;
     for (const auto& candidate : candidates) {
@@ -194,7 +237,7 @@ bool DynamicEcPortTransport::TryInitPawnIO() {
             continue;
         }
 
-        // Wire the runtime pointers so the live probe below can use ReadByteFromEC.
+        // Wire the runtime pointers so the live probe below can use ReadByteFromECUnlocked.
         dllHandle_ = mod;
         pawnHandle_ = candidateHandle;
         pawnOpen_ = openFn;
@@ -202,12 +245,22 @@ bool DynamicEcPortTransport::TryInitPawnIO() {
         pawnExec_ = execFn;
         pawnClose_ = closeFn;
         driverKind_ = PortDriverKind::PawnIO;
+        allowPortFailover_ = false;
         available_ = true;
 
         uint8_t probeCtrl = 0, probeTemp = 0, probeTacho = 0;
-        const bool readable = ReadByteFromEC(memMap_.fanCtrlReg, probeCtrl) &&
-                              ReadByteFromEC(memMap_.tempBank0Start, probeTemp) &&
-                              ReadByteFromEC(memMap_.fanSpeedLowReg, probeTacho);
+        bool readable = false;
+        {
+            EcMutexGuard ecGuard(ecMutex_, legacyEcMutex_);
+            if (ecGuard.Acquired()) {
+                readable = ReadByteFromECUnlocked(memMap_.fanCtrlReg, probeCtrl) &&
+                           ReadByteFromECUnlocked(memMap_.tempBank0Start, probeTemp) &&
+                           ReadByteFromECUnlocked(memMap_.fanSpeedLowReg, probeTacho);
+            } else {
+                EmitDebug("EC mutex acquisition timed out during live probe of " + candidateName + ".");
+            }
+        }
+
         // A live EC answers different registers with different bytes; a dead or mirrored
         // window repeats one byte for every offset.
         if (readable && !(probeCtrl == probeTemp && probeTemp == probeTacho)) {
@@ -215,8 +268,8 @@ bool DynamicEcPortTransport::TryInitPawnIO() {
             loadedModuleName = candidateName;
             char okBuf[192];
             std::snprintf(okBuf, sizeof(okBuf),
-                          "EC port pair 0x%04X/0x%04X live (fanCtrl=0x%02X, temp=0x%02X, tacho=0x%02X).",
-                          ecCtrlPort_, ecDataPort_, probeCtrl, probeTemp, probeTacho);
+                          "EC port pair 0x%04X/0x%04X live via %s (fanCtrl=0x%02X, temp=0x%02X, tacho=0x%02X).",
+                          ecCtrlPort_, ecDataPort_, loadedModuleName.c_str(), probeCtrl, probeTemp, probeTacho);
             EmitDebug(okBuf);
             break;
         }
@@ -227,6 +280,7 @@ bool DynamicEcPortTransport::TryInitPawnIO() {
                       ecCtrlPort_, ecDataPort_, probeCtrl, probeTemp, probeTacho);
         EmitDebug(failBuf);
         available_ = false;
+        allowPortFailover_ = true;
         driverKind_ = PortDriverKind::None;
         pawnHandle_ = nullptr;
         pawnOpen_ = nullptr;
@@ -239,12 +293,16 @@ bool DynamicEcPortTransport::TryInitPawnIO() {
 
     if (!moduleVerified) {
         EmitDebug("PawnIO opened, but no EC module/port pair produced live telemetry.");
+        if (legacyEcMutex_) {
+            CloseHandle(static_cast<HANDLE>(legacyEcMutex_));
+            legacyEcMutex_ = nullptr;
+        }
+        if (ecMutex_) {
+            CloseHandle(static_cast<HANDLE>(ecMutex_));
+            ecMutex_ = nullptr;
+        }
         FreeLibrary(mod);
         return false;
-    }
-
-    if (!ecMutex_) {
-        ecMutex_ = CreateMutexW(nullptr, FALSE, L"Global\\Access_EC");
     }
 
     char backend[192];
@@ -272,11 +330,18 @@ bool DynamicEcPortTransport::TryInitTVicPort() {
     auto writeFn = reinterpret_cast<WritePortFn>(GetProcAddress(mod, "WritePort"));
     auto closeFn = reinterpret_cast<CloseDriverFn>(GetProcAddress(mod, "CloseTVicPort"));
     if (openFn && readFn && writeFn && openFn()) {
+        if (!ecMutex_) {
+            ecMutex_ = CreateMutexW(nullptr, FALSE, L"Global\\Access_EC");
+        }
+        if (!legacyEcMutex_) {
+            legacyEcMutex_ = CreateMutexW(nullptr, FALSE, L"Access_Thinkpad_EC");
+        }
         dllHandle_ = mod;
         readPortFn_ = readFn;
         writePortFn_ = writeFn;
         closeDriverFn_ = closeFn;
         driverKind_ = PortDriverKind::TVicPort;
+        allowPortFailover_ = true;
         available_ = true;
         backendName_ = "Direct EC (TVicPort Runtime Bind)";
         EmitDebug("Initialized TVicPort runtime bind (" + memMap_.mapLabel + ").");
@@ -319,7 +384,7 @@ void DynamicEcPortTransport::Shutdown() {
 #ifdef _WIN32
     if (available_) {
         WriteFanLevel(0, 0x80);
-        if (profile_.fanCount >= 2) {
+        if (profile_.fanCount >= 2 && memMap_.supportsDualFanSwitch) {
             WriteFanLevel(1, 0x80);
         }
     }
@@ -330,6 +395,10 @@ void DynamicEcPortTransport::Shutdown() {
     if (driverKind_ == PortDriverKind::TVicPort && closeDriverFn_) {
         closeDriverFn_();
         closeDriverFn_ = nullptr;
+    }
+    if (legacyEcMutex_) {
+        CloseHandle(static_cast<HANDLE>(legacyEcMutex_));
+        legacyEcMutex_ = nullptr;
     }
     if (ecMutex_) {
         CloseHandle(static_cast<HANDLE>(ecMutex_));
@@ -370,21 +439,39 @@ uint8_t DynamicEcPortTransport::ReadPortByte(uint16_t port) {
     return 0xFF;
 }
 
-void DynamicEcPortTransport::WritePortByte(uint16_t port, uint8_t val) {
+bool DynamicEcPortTransport::WritePortByte(uint16_t port, uint8_t val) {
 #ifdef _WIN32
     if (driverKind_ == PortDriverKind::PawnIO && pawnExec_ && pawnHandle_) {
-        uint64_t inArgs[3] = {static_cast<uint64_t>(port), 1ULL, static_cast<uint64_t>(val)};
         size_t retSize = 0;
-        pawnExec_(pawnHandle_, pawnWriteProc_.c_str(), inArgs, pawnWriteInCount_, nullptr, 0, &retSize);
-        return;
+        int rc = -1;
+        if (pawnWriteInCount_ == 2) {
+            // Current modules declare ioctl_pio_write(port, value)
+            uint64_t inArgs[2] = {static_cast<uint64_t>(port), static_cast<uint64_t>(val)};
+            rc = pawnExec_(pawnHandle_, pawnWriteProc_.c_str(), inArgs, 2, nullptr, 0, &retSize);
+        } else {
+            // Legacy modules declare ioctl_pio_write(port, width, value)
+            uint64_t inArgs[3] = {static_cast<uint64_t>(port), 1ULL, static_cast<uint64_t>(val)};
+            rc = pawnExec_(pawnHandle_, pawnWriteProc_.c_str(), inArgs, pawnWriteInCount_, nullptr, 0, &retSize);
+        }
+        if (rc < 0) {
+            char errBuf[128];
+            std::snprintf(errBuf, sizeof(errBuf),
+                          "PawnIO %s(0x%04X, 0x%02X) failed (rc=%d).",
+                          pawnWriteProc_.c_str(), port, val, rc);
+            EmitDebug(errBuf);
+            return false;
+        }
+        return true;
     }
     if (driverKind_ == PortDriverKind::TVicPort && writePortFn_) {
         writePortFn_(port, val);
+        return true;
     }
 #else
     (void)port;
     (void)val;
 #endif
+    return false;
 }
 
 bool DynamicEcPortTransport::WaitForFlags(uint16_t port, uint8_t flags, bool onoff, int timeoutMs) {
@@ -404,66 +491,117 @@ bool DynamicEcPortTransport::WaitForFlags(uint16_t port, uint8_t flags, bool ono
     return false;
 }
 
-bool DynamicEcPortTransport::ReadByteFromEC(int offset, uint8_t& outData) {
+bool DynamicEcPortTransport::ReadByteFromECUnlocked(int offset, uint8_t& outData) {
     if (!available_) return false;
-#ifdef _WIN32
-    EcMutexGuard ecGuard(ecMutex_);
-#endif
 
     if (!WaitForFlags(ecCtrlPort_, kEcFlagIbf | kEcFlagObf, false, 1000)) {
-        // Automatic Type1 <-> Type2 EC port failover for 2020-2026 X1/T/P platforms
-        if (ecCtrlPort_ == memMap_.cmdPort && memMap_.fallbackCmdPort != 0) {
-            ecCtrlPort_ = memMap_.fallbackCmdPort;
-            ecDataPort_ = memMap_.fallbackDataPort;
+        if (allowPortFailover_) {
+            // Automatic Type1 <-> Type2 EC port failover for 2020-2026 X1/T/P platforms
+            if (ecCtrlPort_ == memMap_.cmdPort && memMap_.fallbackCmdPort != 0) {
+                ecCtrlPort_ = memMap_.fallbackCmdPort;
+                ecDataPort_ = memMap_.fallbackDataPort;
+            } else {
+                ecCtrlPort_ = memMap_.cmdPort;
+                ecDataPort_ = memMap_.dataPort;
+            }
+            char buf[96];
+            std::snprintf(buf, sizeof(buf), "EC WaitForFlags timeout; switching port pair to 0x%04X/0x%04X.", ecCtrlPort_, ecDataPort_);
+            EmitDebug(buf);
         } else {
-            ecCtrlPort_ = memMap_.cmdPort;
-            ecDataPort_ = memMap_.dataPort;
+            EmitDebug("EC WaitForFlags timeout before read.");
         }
-        char buf[64];
-        std::snprintf(buf, sizeof(buf), "EC WaitForFlags timeout; switching port pair to 0x%04X/0x%04X.", ecCtrlPort_, ecDataPort_);
-        EmitDebug(buf);
         return false;
     }
 
-    WritePortByte(ecCtrlPort_, kEcCmdRead);
+    if (!WritePortByte(ecCtrlPort_, kEcCmdRead)) return false;
     if (!WaitForFlags(ecCtrlPort_, kEcFlagIbf, false, 1000)) return false;
 
-    WritePortByte(ecDataPort_, static_cast<uint8_t>(offset));
+    if (!WritePortByte(ecDataPort_, static_cast<uint8_t>(offset))) return false;
     if (!WaitForFlags(ecCtrlPort_, kEcFlagIbf, false, 1000)) return false;
 
-    // The EC puts the register value in its output buffer; without waiting for OBF the data
-    // port returns the address byte just written (observed on ThinkPad T14 Gen 1). Some EC
-    // firmwares never raise OBF on this window, so fall through and read anyway on timeout.
+    // Wait for OBF so the EC has placed the requested register byte in its output buffer.
     WaitForFlags(ecCtrlPort_, kEcFlagObf, true, 250);
 
     outData = ReadPortByte(ecDataPort_);
-    if (debugSink_) {
-        char trace[128];
-        std::snprintf(trace, sizeof(trace), "EC read offset 0x%02X -> 0x%02X (status 0x%02X)",
-                      offset, outData, ReadPortByte(ecCtrlPort_));
-        EmitDebug(trace);
-    }
     return true;
 }
 
-bool DynamicEcPortTransport::WriteByteToEC(int offset, uint8_t data) {
+bool DynamicEcPortTransport::WriteByteToECUnlocked(int offset, uint8_t data) {
     if (!available_) return false;
-#ifdef _WIN32
-    EcMutexGuard ecGuard(ecMutex_);
-#endif
 
     if (!WaitForFlags(ecCtrlPort_, kEcFlagIbf | kEcFlagObf, false, 1000)) return false;
 
-    WritePortByte(ecCtrlPort_, kEcCmdWrite);
+    if (!WritePortByte(ecCtrlPort_, kEcCmdWrite)) return false;
     if (!WaitForFlags(ecCtrlPort_, kEcFlagIbf, false, 1000)) return false;
 
-    WritePortByte(ecDataPort_, static_cast<uint8_t>(offset));
+    if (!WritePortByte(ecDataPort_, static_cast<uint8_t>(offset))) return false;
     if (!WaitForFlags(ecCtrlPort_, kEcFlagIbf, false, 1000)) return false;
 
-    WritePortByte(ecDataPort_, data);
+    if (!WritePortByte(ecDataPort_, data)) return false;
     if (!WaitForFlags(ecCtrlPort_, kEcFlagIbf, false, 1000)) return false;
 
     return true;
+}
+
+bool DynamicEcPortTransport::ReadTwrSensorsUnlocked(std::array<int, 12>& outSensors) {
+#ifdef _WIN32
+    if (!available_ || ecCtrlPort_ != 0x1604) return false;
+
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        bool ctrlZero = false;
+        for (int t = 0; t < 1000; t += 10) {
+            const uint8_t status = ReadPortByte(0x1604);
+            if (status == 0x00) {
+                ctrlZero = true;
+                break;
+            }
+            if (status & 0x50) {
+                (void)ReadPortByte(0x161F);
+            }
+            Sleep(10);
+        }
+        if (!ctrlZero) continue;
+
+        if (!WritePortByte(0x1610, 0x20)) return false;
+        const uint8_t ack = ReadPortByte(0x1604);
+        if ((ack & 0x20) == 0) continue;
+
+        for (uint16_t i = 1; i <= 15; ++i) {
+            if (!WritePortByte(static_cast<uint16_t>(0x1610 + i), 0x00)) return false;
+        }
+
+        uint8_t ready = 0;
+        for (int t = 0; t < 250; ++t) {
+            ready = ReadPortByte(0x1604);
+            if (ready == 0x50) break;
+            Sleep(1);
+        }
+        if (ready != 0x50) continue;
+
+        std::array<uint8_t, 16> rawRow{};
+        for (uint16_t i = 0; i < 16; ++i) {
+            rawRow[i] = ReadPortByte(static_cast<uint16_t>(0x1610 + i));
+        }
+
+        // Exact TPFanCtrl2 UseTWR mapping across the 16-byte ThinkPad EC window (skips [5] and [7])
+        outSensors[0] = static_cast<int>(rawRow[0]);   // 0x78
+        outSensors[1] = static_cast<int>(rawRow[1]);   // 0x79
+        outSensors[2] = static_cast<int>(rawRow[2]);   // 0x7A
+        outSensors[3] = static_cast<int>(rawRow[3]);   // 0x7B
+        outSensors[4] = static_cast<int>(rawRow[4]);   // 0x7C
+        outSensors[5] = static_cast<int>(rawRow[6]);   // 0x7D
+        outSensors[6] = static_cast<int>(rawRow[8]);   // 0x7E
+        outSensors[7] = static_cast<int>(rawRow[9]);   // 0x7F
+        outSensors[8] = static_cast<int>(rawRow[10]);  // 0xC0
+        outSensors[9] = static_cast<int>(rawRow[11]);  // 0xC1
+        outSensors[10] = static_cast<int>(rawRow[12]); // 0xC2
+        outSensors[11] = static_cast<int>(rawRow[13]); // 0xC3
+        return true;
+    }
+#else
+    (void)outSensors;
+#endif
+    return false;
 }
 
 bool DynamicEcPortTransport::ReadTelemetry(EcRawState& outState) {
@@ -472,37 +610,68 @@ bool DynamicEcPortTransport::ReadTelemetry(EcRawState& outState) {
         return false;
     }
 
+#ifdef _WIN32
+    EcMutexGuard ecGuard(ecMutex_, legacyEcMutex_);
+    if (!ecGuard.Acquired()) {
+        EmitDebug("EC mutex acquisition timed out in ReadTelemetry.");
+        outState.valid = false;
+        return false;
+    }
+#endif
+
     uint8_t fanCtrl = 0x80;
-    if (!ReadByteFromEC(memMap_.fanCtrlReg, fanCtrl)) return false;
+    if (!ReadByteFromECUnlocked(memMap_.fanCtrlReg, fanCtrl)) return false;
     outState.fan1Ctrl = fanCtrl;
     outState.fan2Ctrl = fanCtrl;
 
     if (memMap_.supportsDualFanSwitch) {
-        if (!WriteByteToEC(memMap_.fanSwitchReg, 0x01)) return false;
+        if (!WriteByteToECUnlocked(memMap_.fanSwitchReg, 0x01)) return false;
         uint8_t lo2 = 0, hi2 = 0;
-        if (!ReadByteFromEC(memMap_.fanSpeedLowReg, lo2)) return false;
-        if (!ReadByteFromEC(memMap_.fanSpeedHighReg, hi2)) return false;
+        if (!ReadByteFromECUnlocked(memMap_.fanSpeedLowReg, lo2)) return false;
+        if (!ReadByteFromECUnlocked(memMap_.fanSpeedHighReg, hi2)) return false;
         lastFan2Rpm_ = DecodeTachometerRpm(lo2, hi2, lastFan2Rpm_, memMap_.rpmGlitchThreshold);
         outState.fan2Rpm = lastFan2Rpm_;
-        if (!ReadByteFromEC(memMap_.fanCtrlReg, outState.fan2Ctrl)) return false;
+        if (!ReadByteFromECUnlocked(memMap_.fanCtrlReg, outState.fan2Ctrl)) return false;
+        if (!WriteByteToECUnlocked(memMap_.fanSwitchReg, 0x00)) return false;
     }
 
-    if (!WriteByteToEC(memMap_.fanSwitchReg, 0x00)) return false;
     uint8_t lo1 = 0, hi1 = 0;
-    if (!ReadByteFromEC(memMap_.fanSpeedLowReg, lo1)) return false;
-    if (!ReadByteFromEC(memMap_.fanSpeedHighReg, hi1)) return false;
+    if (!ReadByteFromECUnlocked(memMap_.fanSpeedLowReg, lo1)) return false;
+    if (!ReadByteFromECUnlocked(memMap_.fanSpeedHighReg, hi1)) return false;
     lastFan1Rpm_ = DecodeTachometerRpm(lo1, hi1, lastFan1Rpm_, memMap_.rpmGlitchThreshold);
     outState.fan1Rpm = lastFan1Rpm_;
 
-    for (int i = 0; i < memMap_.tempBank0Count && i < 8; ++i) {
-        uint8_t tempByte = 0;
-        if (!ReadByteFromEC(memMap_.tempBank0Start + i, tempByte)) return false;
-        outState.rawSensors[static_cast<size_t>(i)] = static_cast<int>(tempByte);
+    bool usedTwr = false;
+    if (useTwr_ && ecCtrlPort_ == 0x1604) {
+        usedTwr = ReadTwrSensorsUnlocked(outState.rawSensors);
+        if (!usedTwr) {
+            EmitDebug("UseTWR row-transfer did not settle; falling back to per-register EC reads.");
+        }
     }
-    for (int i = 0; i < memMap_.tempBank1Count && (8 + i) < 12; ++i) {
-        uint8_t tempByte = 0;
-        if (!ReadByteFromEC(memMap_.tempBank1Start + i, tempByte)) return false;
-        outState.rawSensors[static_cast<size_t>(8 + i)] = static_cast<int>(tempByte);
+
+    if (!usedTwr) {
+        for (int i = 0; i < memMap_.tempBank0Count && i < 8; ++i) {
+            uint8_t tempByte = 0;
+            if (!ReadByteFromECUnlocked(memMap_.tempBank0Start + i, tempByte)) return false;
+            outState.rawSensors[static_cast<size_t>(i)] = static_cast<int>(tempByte);
+        }
+        for (int i = 0; i < memMap_.tempBank1Count && (8 + i) < 12; ++i) {
+            uint8_t tempByte = 0;
+            if (!ReadByteFromECUnlocked(memMap_.tempBank1Start + i, tempByte)) return false;
+            outState.rawSensors[static_cast<size_t>(8 + i)] = static_cast<int>(tempByte);
+        }
+    }
+
+    if (debugSink_) {
+        char trace[160];
+        std::snprintf(
+            trace, sizeof(trace),
+            "EC telemetry (%s): 0x2F=0x%02X/%02X rpm=%d/%d cpu=%dC",
+            usedTwr ? "TWR" : "REG",
+            outState.fan1Ctrl, outState.fan2Ctrl,
+            outState.fan1Rpm, outState.fan2Rpm,
+            outState.rawSensors[0]);
+        EmitDebug(trace);
     }
 
     outState.valid = true;
@@ -515,27 +684,61 @@ bool DynamicEcPortTransport::WriteFanLevel(int fanIndex, int level) {
 
 #ifdef _WIN32
     for (int i = 0; i < 5; ++i) {
-        if (profile_.fanCount >= 2 && profile_.independentDualFanControl) {
-            WriteByteToEC(memMap_.fanSwitchReg, fanIndex == 1 ? 0x01 : 0x00);
-            WriteByteToEC(memMap_.fanCtrlReg, target);
+        if (profile_.fanCount >= 2 && memMap_.supportsDualFanSwitch && profile_.independentDualFanControl) {
+            {
+                EcMutexGuard ecGuard(ecMutex_, legacyEcMutex_);
+                if (!ecGuard.Acquired()) {
+                    Sleep(50);
+                    continue;
+                }
+                WriteByteToECUnlocked(memMap_.fanSwitchReg, fanIndex == 1 ? 0x01 : 0x00);
+                WriteByteToECUnlocked(memMap_.fanCtrlReg, target);
+            }
             Sleep(100);
-            uint8_t verify = 0;
-            if (ReadByteFromEC(memMap_.fanCtrlReg, verify) && verify == target) {
-                return true;
+            {
+                EcMutexGuard ecGuard(ecMutex_, legacyEcMutex_);
+                uint8_t verify = 0;
+                if (ecGuard.Acquired()) {
+                    WriteByteToECUnlocked(memMap_.fanSwitchReg, fanIndex == 1 ? 0x01 : 0x00);
+                    if (ReadByteFromECUnlocked(memMap_.fanCtrlReg, verify) && verify == target) {
+                        return true;
+                    }
+                }
             }
         } else {
-            WriteByteToEC(memMap_.fanSwitchReg, 0x00);
-            WriteByteToEC(memMap_.fanCtrlReg, target);
+            {
+                EcMutexGuard ecGuard(ecMutex_, legacyEcMutex_);
+                if (!ecGuard.Acquired()) {
+                    Sleep(50);
+                    continue;
+                }
+                if (memMap_.supportsDualFanSwitch) {
+                    WriteByteToECUnlocked(memMap_.fanSwitchReg, 0x00);
+                }
+                WriteByteToECUnlocked(memMap_.fanCtrlReg, target);
+            }
             Sleep(100);
             if (memMap_.supportsDualFanSwitch) {
-                WriteByteToEC(memMap_.fanSwitchReg, 0x01);
-                WriteByteToEC(memMap_.fanCtrlReg, target);
+                {
+                    EcMutexGuard ecGuard(ecMutex_, legacyEcMutex_);
+                    if (ecGuard.Acquired()) {
+                        WriteByteToECUnlocked(memMap_.fanSwitchReg, 0x01);
+                        WriteByteToECUnlocked(memMap_.fanCtrlReg, target);
+                    }
+                }
                 Sleep(100);
             }
-            WriteByteToEC(memMap_.fanSwitchReg, 0x00);
-            uint8_t verify = 0;
-            if (ReadByteFromEC(memMap_.fanCtrlReg, verify) && verify == target) {
-                return true;
+            {
+                EcMutexGuard ecGuard(ecMutex_, legacyEcMutex_);
+                uint8_t verify = 0;
+                if (ecGuard.Acquired()) {
+                    if (memMap_.supportsDualFanSwitch) {
+                        WriteByteToECUnlocked(memMap_.fanSwitchReg, 0x00);
+                    }
+                    if (ReadByteFromECUnlocked(memMap_.fanCtrlReg, verify) && verify == target) {
+                        return true;
+                    }
+                }
             }
         }
         Sleep(250);
@@ -549,15 +752,19 @@ bool DynamicEcPortTransport::WriteFanLevel(int fanIndex, int level) {
 
 bool DynamicEcPortTransport::ToggleBluetooth(bool edr) {
     if (!available_) return false;
+#ifdef _WIN32
+    EcMutexGuard ecGuard(ecMutex_, legacyEcMutex_);
+    if (!ecGuard.Acquired()) return false;
+#endif
     const int offset = edr ? memMap_.btEdrOffset : memMap_.btLegacyOffset;
     const uint8_t mask = edr ? 16 : 32;
     const uint8_t anyway = edr ? 32 : 16;
     uint8_t cur = 0;
-    if (!ReadByteFromEC(offset, cur)) return false;
+    if (!ReadByteFromECUnlocked(offset, cur)) return false;
     const uint8_t next = (cur & mask) ? ((cur - mask) | anyway) : ((cur + mask) | anyway);
-    if (!WriteByteToEC(offset, next)) return false;
+    if (!WriteByteToECUnlocked(offset, next)) return false;
     uint8_t verify = 0;
-    if (!ReadByteFromEC(offset, verify)) return false;
+    if (!ReadByteFromECUnlocked(offset, verify)) return false;
     return (verify & mask) != 0;
 }
 

@@ -39,7 +39,7 @@ EcMemoryMap GetMemoryMapForProfile(const ThinkPadModelProfile& profile) {
     map.tempBank1Count = 4;
     map.btEdrOffset = 58;
     map.btLegacyOffset = 59;
-    map.rpmGlitchThreshold = 0x1FFF;
+    map.rpmGlitchThreshold = 0x3FFF;
     map.supportsDualFanSwitch = (profile.fanCount >= 2);
 
     switch (profile.series) {

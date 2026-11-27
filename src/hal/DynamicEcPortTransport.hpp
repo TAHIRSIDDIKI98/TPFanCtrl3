@@ -24,6 +24,8 @@ public:
 
     const EcMemoryMap& MemoryMap() const { return memMap_; }
     void SetDebugSink(std::function<void(const std::string&)> sink);
+    void SetUseTwr(bool enabled) { useTwr_ = enabled; }
+    bool UseTwr() const { return useTwr_; }
 
     bool ReadTelemetry(EcRawState& outState) override;
     bool WriteFanLevel(int fanIndex, int level) override;
@@ -37,15 +39,18 @@ private:
     void EmitDebug(const std::string& msg) const;
 
     bool WaitForFlags(uint16_t port, uint8_t flags, bool onoff, int timeoutMs);
-    bool ReadByteFromEC(int offset, uint8_t& outData);
-    bool WriteByteToEC(int offset, uint8_t data);
+    bool ReadByteFromECUnlocked(int offset, uint8_t& outData);
+    bool WriteByteToECUnlocked(int offset, uint8_t data);
+    bool ReadTwrSensorsUnlocked(std::array<int, 12>& outSensors);
     uint8_t ReadPortByte(uint16_t port);
-    void WritePortByte(uint16_t port, uint8_t val);
+    bool WritePortByte(uint16_t port, uint8_t val);
 
     ThinkPadModelProfile profile_;
     EcMemoryMap memMap_;
     PortDriverKind driverKind_ = PortDriverKind::None;
     bool available_ = false;
+    bool allowPortFailover_ = true;
+    bool useTwr_ = false;
     std::string backendName_ = "Direct EC (Unavailable)";
     uint16_t ecCtrlPort_ = 0x1604;
     uint16_t ecDataPort_ = 0x1600;
@@ -55,9 +60,10 @@ private:
 
 #ifdef _WIN32
     void* dllHandle_ = nullptr;
-    // Serialises EC transactions with Windows' ACPI EC driver; both PawnIO LPC/EC modules
-    // document that the "\BaseNamedObjects\Access_EC" mutant must be held.
+    // Serialises EC transactions with Windows' ACPI EC driver ("Global\Access_EC")
+    // and legacy ThinkPad EC utilities ("Access_Thinkpad_EC").
     void* ecMutex_ = nullptr;
+    void* legacyEcMutex_ = nullptr;
 
     // PawnIO runtime-bound C API (PawnIOLib.dll)
     void* pawnHandle_ = nullptr;

@@ -210,7 +210,9 @@ std::string IniConfig::DefaultIniText() {
         "UiTheme=ModernDark\n"
         "AutoPowerSwitch=1\n"
         "AcThermalProfile=Balanced\n"
-        "BatteryThermalProfile=Whisper\n";
+        "BatteryThermalProfile=Whisper\n"
+        "CriticalTempC=95\n"
+        "UseTWR=0\n";
 }
 
 AppConfig IniConfig::CreateDefault() {
@@ -226,6 +228,7 @@ AppConfig IniConfig::Parse(const std::string& iniText) {
     cfg.fan2SmartLevels2.clear();
 
     std::optional<bool> explicitFahrenheit;
+    std::optional<int> explicitCriticalTemp;
     std::istringstream stream(iniText);
     std::string rawLine;
     while (std::getline(stream, rawLine)) {
@@ -273,6 +276,7 @@ AppConfig IniConfig::Parse(const std::string& iniText) {
         else if (keyLower == "manfanspeed2") cfg.manFanSpeed2 = std::clamp(safeInt(0), 0, 255);
         else if (keyLower == "manualfanslinked") cfg.manualFansLinked = safeInt(1) != 0;
         else if (keyLower == "manmodeexit") cfg.manModeExit = safeInt(78);
+        else if (keyLower == "criticaltempc") explicitCriticalTemp = safeInt(95);
         else if (keyLower == "stayontop") cfg.stayOnTop = safeInt(1) != 0;
         else if (keyLower == "slimdialog") cfg.slimDialog = safeInt(0) != 0;
         else if (keyLower == "bluetoothedr") cfg.bluetoothEdr = safeInt(0) != 0;
@@ -387,6 +391,12 @@ AppConfig IniConfig::Parse(const std::string& iniText) {
         cfg.fahrenheit = true;
     }
 
+    if (explicitCriticalTemp.has_value()) {
+        cfg.criticalTempC = *explicitCriticalTemp;
+    } else {
+        cfg.criticalTempC = cfg.fahrenheit ? 203 : 95;
+    }
+
     return cfg;
 }
 
@@ -482,6 +492,8 @@ std::string IniConfig::Serialize(const AppConfig& cfg, const ThinkPadModelProfil
     out << "AutoPowerSwitch=" << (cfg.autoPowerSwitch ? 1 : 0) << "\n";
     out << "AcThermalProfile=" << ThermalProfileToString(cfg.acThermalProfile) << "\n";
     out << "BatteryThermalProfile=" << ThermalProfileToString(cfg.batteryThermalProfile) << "\n";
+    out << "CriticalTempC=" << cfg.criticalTempC << "\n";
+    out << "UseTWR=" << (cfg.useTwr ? 1 : 0) << "\n";
     if (cfg.fahrenheit) {
         out << "Fahrenheit=1\n";
     }
@@ -523,6 +535,19 @@ ValidationReport IniConfig::Validate(const AppConfig& config, const ThinkPadMode
             "ManModeExit",
             "ManModeExit=" + std::to_string(config.manModeExit) + " is unusually low or dangerously high.",
             "Recommended safety range is 75-90 C (167-194 F)."
+        });
+        report.warningCount++;
+    }
+
+    const int critLimitMin = config.fahrenheit ? 167 : 75;
+    const int critLimitMax = config.fahrenheit ? 221 : 105;
+    if (config.criticalTempC < critLimitMin || config.criticalTempC > critLimitMax) {
+        report.issues.push_back({
+            ValidationSeverity::Warning,
+            "CRITICAL_TEMP_BOUNDS",
+            "CriticalTempC",
+            "CriticalTempC=" + std::to_string(config.criticalTempC) + " is outside recommended safety range.",
+            "Recommended Emergency Protocol threshold is 92-100 C (default 95 C / 203 F)."
         });
         report.warningCount++;
     }
@@ -618,6 +643,7 @@ void IniConfig::ConvertTemperatureUnit(AppConfig& config, bool toFahrenheit) {
     };
 
     config.manModeExit = convTemp(config.manModeExit);
+    config.criticalTempC = convTemp(config.criticalTempC);
     for (int& lvl : config.iconLevels) {
         lvl = convTemp(lvl);
     }

@@ -20,9 +20,11 @@ public:
     void AppendLogLines(const std::vector<std::string>& lines, bool logToFile);
     void AppendDebugLine(const std::string& timestampStr, const std::string& line);
     void AppendCsvRows(const std::vector<std::string>& rows, bool logToCsv, bool fahrenheit);
+    void AppendFrameBudgetLogs(const std::vector<std::string>& lines);
 
     std::string LogFilePath() const;
     std::string CsvFilePath() const;
+    std::string FrameBudgetLogPath() const;
 
 private:
     void RotateIfOversized(const std::string& path);

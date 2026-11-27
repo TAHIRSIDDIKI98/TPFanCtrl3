@@ -42,6 +42,7 @@ private:
 #ifdef _WIN32
     void* wbemLocator_ = nullptr;
     void* wbemServices_ = nullptr;
+    bool coInitialized_ = false;
 #endif
 };
 

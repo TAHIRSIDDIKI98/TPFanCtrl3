@@ -109,7 +109,7 @@ struct EcMemoryMap {
     uint8_t tempBank1Count = 4;
     int btEdrOffset = 58;
     int btLegacyOffset = 59;
-    int rpmGlitchThreshold = 0x1FFF;
+    int rpmGlitchThreshold = 0x3FFF;
     bool supportsDualFanSwitch = false;
     std::string mapLabel = "ThinkPad EC Type1 (0x1604/0x1600)";
 };
@@ -120,6 +120,7 @@ struct AppConfig {
     int manFanSpeed2 = 0;
     bool manualFansLinked = true;
     int manModeExit = 78;    // in configured unit (C or F)
+    int criticalTempC = 95;  // Emergency thermal overlay trigger in configured unit (C or F)
     bool stayOnTop = true;
     bool slimDialog = false;
     bool bluetoothEdr = false;

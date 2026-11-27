@@ -108,7 +108,9 @@ bool WinAcpiWmiTransport::Initialize() {
 #ifdef _WIN32
     if (initialized_) return true;
     HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) {
+    if (hr == S_OK || hr == S_FALSE) {
+        coInitialized_ = true;
+    } else if (hr != RPC_E_CHANGED_MODE) {
         return false;
     }
 
@@ -120,6 +122,10 @@ bool WinAcpiWmiTransport::Initialize() {
         IID_IWbemLocator,
         reinterpret_cast<void**>(&locator));
     if (FAILED(hr) || !locator) {
+        if (coInitialized_) {
+            CoUninitialize();
+            coInitialized_ = false;
+        }
         return false;
     }
 
@@ -130,6 +136,10 @@ bool WinAcpiWmiTransport::Initialize() {
 
     if (FAILED(hr) || !services) {
         locator->Release();
+        if (coInitialized_) {
+            CoUninitialize();
+            coInitialized_ = false;
+        }
         return false;
     }
 
@@ -162,6 +172,10 @@ void WinAcpiWmiTransport::Shutdown() {
     if (wbemLocator_) {
         static_cast<IWbemLocator*>(wbemLocator_)->Release();
         wbemLocator_ = nullptr;
+    }
+    if (coInitialized_) {
+        CoUninitialize();
+        coInitialized_ = false;
     }
 #endif
     initialized_ = false;
