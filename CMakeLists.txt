@@ -27,7 +27,9 @@ if(WIN32)
         src/win/main.cpp
         src/win/TrayIconHost.cpp
         src/win/ClassicDialogWindow.cpp
+        src/win/MiniHudWindow.cpp
         src/win/ModernConsoleWindow.cpp
+        src/win/ThermalGlitchEffect.cpp
         src/hal/WinAcpiWmiTransport.cpp
         src/hal/DynamicEcPortTransport.cpp
         res/TPFanCtrl3.rc
@@ -35,6 +37,10 @@ if(WIN32)
     target_link_libraries(TPFanCtrl3 PRIVATE
         tpfanctrl3_core
         d2d1
+        d3d11
+        dxgi
+        d3dcompiler
+        dxguid
         dwrite
         dwmapi
         wbemuuid

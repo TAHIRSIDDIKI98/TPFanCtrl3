@@ -16,6 +16,8 @@ public:
     static std::string Serialize(const AppConfig& config, const ThinkPadModelProfile* model = nullptr);
 
     static ValidationReport Validate(const AppConfig& config, const ThinkPadModelProfile* model = nullptr);
+
+    static void ConvertTemperatureUnit(AppConfig& config, bool toFahrenheit);
 };
 
 } // namespace tpfan

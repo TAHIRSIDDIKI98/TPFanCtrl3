@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
+#include <optional>
 #include <sstream>
 
 namespace tpfan {
@@ -204,7 +206,10 @@ std::string IniConfig::DefaultIniText() {
         "Fan2Level=82 7 0 2\n"
         "Fan2Level=90 128 0 0\n"
         "TransportMode=Auto\n"
-        "UiTheme=ModernDark\n";
+        "UiTheme=ModernDark\n"
+        "AutoPowerSwitch=1\n"
+        "AcThermalProfile=Balanced\n"
+        "BatteryThermalProfile=Whisper\n";
 }
 
 AppConfig IniConfig::CreateDefault() {
@@ -219,6 +224,7 @@ AppConfig IniConfig::Parse(const std::string& iniText) {
     cfg.fan2SmartLevels1.clear();
     cfg.fan2SmartLevels2.clear();
 
+    std::optional<bool> explicitFahrenheit;
     std::istringstream stream(iniText);
     std::string rawLine;
     while (std::getline(stream, rawLine)) {
@@ -343,7 +349,21 @@ AppConfig IniConfig::Parse(const std::string& iniText) {
             else if (valLower == "virtualdryrun") cfg.transportPreference = TransportTier::VirtualDryRun;
             else cfg.transportPreference = TransportTier::NativeWmiAcpi;
         } else if (keyLower == "uitheme") {
-            cfg.uiStyle = (valLower == "classicdialog") ? UiStyle::ClassicDialog : UiStyle::ModernDark;
+            if (valLower == "classicdialog") cfg.uiStyle = UiStyle::ClassicDialog;
+            else if (valLower == "minihud") cfg.uiStyle = UiStyle::MiniHud;
+            else cfg.uiStyle = UiStyle::ModernDark;
+        } else if (keyLower == "autopowerswitch") {
+            cfg.autoPowerSwitch = safeInt(1) != 0;
+        } else if (keyLower == "acthermalprofile") {
+            if (valLower == "whisper") cfg.acThermalProfile = ThermalProfileKind::Whisper;
+            else if (valLower == "performance") cfg.acThermalProfile = ThermalProfileKind::Performance;
+            else cfg.acThermalProfile = ThermalProfileKind::Balanced;
+        } else if (keyLower == "batterythermalprofile") {
+            if (valLower == "balanced") cfg.batteryThermalProfile = ThermalProfileKind::Balanced;
+            else if (valLower == "performance") cfg.batteryThermalProfile = ThermalProfileKind::Performance;
+            else cfg.batteryThermalProfile = ThermalProfileKind::Whisper;
+        } else if (keyLower == "fahrenheit") {
+            explicitFahrenheit = (safeInt(0) != 0);
         }
     }
 
@@ -360,7 +380,9 @@ AppConfig IniConfig::Parse(const std::string& iniText) {
         cfg.fan2SmartLevels2 = cfg.smartLevels2;
     }
 
-    if (!cfg.smartLevels1.empty() && cfg.smartLevels1.front().tempC >= 80) {
+    if (explicitFahrenheit.has_value()) {
+        cfg.fahrenheit = *explicitFahrenheit;
+    } else if (!cfg.smartLevels1.empty() && cfg.smartLevels1.front().tempC >= 80) {
         cfg.fahrenheit = true;
     }
 
@@ -452,7 +474,16 @@ std::string IniConfig::Serialize(const AppConfig& cfg, const ThinkPadModelProfil
     else if (cfg.transportPreference == TransportTier::DirectEc) transportName = "DirectEc";
     else if (cfg.transportPreference == TransportTier::VirtualDryRun) transportName = "VirtualDryRun";
     out << "TransportMode=" << transportName << "\n";
-    out << "UiTheme=" << (cfg.uiStyle == UiStyle::ClassicDialog ? "ClassicDialog" : "ModernDark") << "\n";
+    const char* uiName = "ModernDark";
+    if (cfg.uiStyle == UiStyle::ClassicDialog) uiName = "ClassicDialog";
+    else if (cfg.uiStyle == UiStyle::MiniHud) uiName = "MiniHud";
+    out << "UiTheme=" << uiName << "\n";
+    out << "AutoPowerSwitch=" << (cfg.autoPowerSwitch ? 1 : 0) << "\n";
+    out << "AcThermalProfile=" << ThermalProfileToString(cfg.acThermalProfile) << "\n";
+    out << "BatteryThermalProfile=" << ThermalProfileToString(cfg.batteryThermalProfile) << "\n";
+    if (cfg.fahrenheit) {
+        out << "Fahrenheit=1\n";
+    }
 
     return out.str();
 }
@@ -561,6 +592,39 @@ ValidationReport IniConfig::Validate(const AppConfig& config, const ThinkPadMode
     }
 
     return report;
+}
+
+void IniConfig::ConvertTemperatureUnit(AppConfig& config, bool toFahrenheit) {
+    if (config.fahrenheit == toFahrenheit) return;
+
+    auto convTemp = [toFahrenheit](int t) -> int {
+        return toFahrenheit
+            ? static_cast<int>(std::round(static_cast<double>(t) * 9.0 / 5.0 + 32.0))
+            : static_cast<int>(std::round((static_cast<double>(t) - 32.0) * 5.0 / 9.0));
+    };
+    auto convDelta = [toFahrenheit](int d) -> int {
+        if (d <= 0) return 0;
+        return toFahrenheit
+            ? std::max(1, static_cast<int>(std::round(static_cast<double>(d) * 9.0 / 5.0)))
+            : std::max(0, static_cast<int>(std::round(static_cast<double>(d) * 5.0 / 9.0)));
+    };
+    auto convCurve = [&](std::vector<SmartLevelPoint>& curve) {
+        for (auto& pt : curve) {
+            pt.tempC = convTemp(pt.tempC);
+            pt.hystUp = convDelta(pt.hystUp);
+            pt.hystDown = convDelta(pt.hystDown);
+        }
+    };
+
+    config.manModeExit = convTemp(config.manModeExit);
+    for (int& lvl : config.iconLevels) {
+        lvl = convTemp(lvl);
+    }
+    convCurve(config.smartLevels1);
+    convCurve(config.smartLevels2);
+    convCurve(config.fan2SmartLevels1);
+    convCurve(config.fan2SmartLevels2);
+    config.fahrenheit = toFahrenheit;
 }
 
 } // namespace tpfan

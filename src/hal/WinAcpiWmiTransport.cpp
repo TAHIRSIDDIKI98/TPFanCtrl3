@@ -264,6 +264,12 @@ bool WinAcpiWmiTransport::WriteFanLevel(int fanIndex, int level) {
             &GUID_PROCESSOR_SETTINGS_SUBGROUP,
             &GUID_SYSTEM_COOLING_POLICY,
             coolingPolicy);
+        PowerWriteDCValueIndex(
+            nullptr,
+            activePolicy,
+            &GUID_PROCESSOR_SETTINGS_SUBGROUP,
+            &GUID_SYSTEM_COOLING_POLICY,
+            coolingPolicy);
         PowerSetActiveScheme(nullptr, activePolicy);
         LocalFree(activePolicy);
     }

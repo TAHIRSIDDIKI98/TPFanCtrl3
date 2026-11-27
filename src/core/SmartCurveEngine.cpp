@@ -1,5 +1,6 @@
 #include "SmartCurveEngine.hpp"
 #include "EcMemoryMap.hpp"
+#include "ModelDatabase.hpp"
 
 #include <algorithm>
 #include <array>
@@ -167,6 +168,93 @@ std::string SmartCurveEngine::ToggleIgnoreSensor(const std::string& sensorName) 
     return config_.ignoreSensors;
 }
 
+void SmartCurveEngine::AdjustSensorOffset(int sensorIndex, int delta) {
+    if (sensorIndex < 0 || sensorIndex >= 12) return;
+    auto& off = config_.sensorOffsets[static_cast<size_t>(sensorIndex)];
+    off.offs = std::clamp(off.offs + delta, -15, 15);
+    snapshot_.sensors[static_cast<size_t>(sensorIndex)].appliedOffset = off.offs;
+    AppendLog("", "Sensor " + config_.sensorNames[static_cast<size_t>(sensorIndex)] +
+                  " offset -> " + std::to_string(off.offs) + " C");
+}
+
+void SmartCurveEngine::ResetPeaks() {
+    snapshot_.fan1PeakRpm = snapshot_.fan1Rpm;
+    snapshot_.fan2PeakRpm = snapshot_.fan2Rpm;
+    for (auto& s : snapshot_.sensors) {
+        s.peakTempC = s.active ? s.biasedTempC : 0;
+    }
+    AppendLog("", "Session thermal & RPM peak-hold counters reset.");
+}
+
+void SmartCurveEngine::SetFanCount(int fanCount) {
+    fanCount_ = std::clamp(fanCount, 1, 2);
+}
+
+bool SmartCurveEngine::SetPowerSource(bool onAcPower, const ThinkPadModelProfile& model) {
+    fanCount_ = std::clamp(model.fanCount, 1, 2);
+    const bool changed = !hasPowerState_ || (snapshot_.onAcPower != onAcPower);
+    hasPowerState_ = true;
+    snapshot_.onAcPower = onAcPower;
+    if (!changed || !config_.autoPowerSwitch) return false;
+
+    const ThermalProfileKind targetProf = onAcPower
+        ? config_.acThermalProfile
+        : config_.batteryThermalProfile;
+    if (config_.thermalProfile == targetProf) return false;
+
+    // Preserve user sensor customizations, logging, UI style & transport preferences
+    const auto savedOffsets = config_.sensorOffsets;
+    const auto savedIgnore = config_.ignoreSensors;
+    const auto savedLogFile = config_.log2File;
+    const auto savedLogCsv = config_.log2Csv;
+    const auto savedAutoPower = config_.autoPowerSwitch;
+    const auto savedAcProf = config_.acThermalProfile;
+    const auto savedBatProf = config_.batteryThermalProfile;
+    const auto savedFahr = config_.fahrenheit;
+    const auto savedUi = config_.uiStyle;
+    const auto savedTransport = config_.transportPreference;
+
+    ModelDatabase::ApplyModelPreset(config_, model, targetProf);
+    config_.sensorOffsets = savedOffsets;
+    config_.ignoreSensors = savedIgnore;
+    config_.log2File = savedLogFile;
+    config_.log2Csv = savedLogCsv;
+    config_.autoPowerSwitch = savedAutoPower;
+    config_.acThermalProfile = savedAcProf;
+    config_.batteryThermalProfile = savedBatProf;
+    config_.fahrenheit = savedFahr;
+    config_.uiStyle = savedUi;
+    config_.transportPreference = savedTransport;
+
+    snapshot_.lastSmartLevel1 = -1;
+    snapshot_.lastSmartLevel2 = -1;
+    AppendLog("", std::string("Power source -> ") + (onAcPower ? "AC Mains" : "Battery") +
+                  " · Switched profile to " + ThermalProfileToString(targetProf));
+    return true;
+}
+
+void SmartCurveEngine::SetTransport(std::shared_ptr<IEcTransport> transport, bool sandboxActive) {
+    transport_ = std::move(transport);
+    snapshot_.sandboxActive = sandboxActive;
+    snapshot_.lastSmartLevel1 = -1;
+    snapshot_.lastSmartLevel2 = -1;
+    if (transport_) {
+        snapshot_.activeTransport = transport_->Tier();
+        snapshot_.transportLabel = transport_->Name();
+        AppendLog("", std::string("Transport switched -> ") + snapshot_.transportLabel);
+    }
+}
+
+void SmartCurveEngine::SetSandboxWorkloadState(int cpuPct, int gpuPct, int ambientC) {
+    snapshot_.simCpuLoadPct = std::clamp(cpuPct, 0, 100);
+    snapshot_.simGpuLoadPct = std::clamp(gpuPct, 0, 100);
+    snapshot_.simAmbientC = std::clamp(ambientC, 15, 40);
+}
+
+void SmartCurveEngine::SetLastSavedIniTime(const std::string& ts) {
+    snapshot_.lastSavedIniTime = ts;
+}
+
 void SmartCurveEngine::OnLidStateChanged(bool closed) {
     if (closed && !snapshot_.isLidClosed) {
         snapshot_.isLidClosed = true;
@@ -283,9 +371,17 @@ bool SmartCurveEngine::StepCycle(const std::string& timestampStr) {
     EcRawState raw;
     if (!transport_->ReadTelemetry(raw) || !raw.valid) {
         snapshot_.readErrorCount++;
+        snapshot_.fanHardwareFailure = true;
+        snapshot_.emergencyActive = true;
+        snapshot_.emergencyReason = "EC TELEMETRY READ FAILURE (#" +
+                                    std::to_string(snapshot_.readErrorCount) + "/" +
+                                    std::to_string(config_.maxReadErrors) + ")";
         AppendLog(timestampStr, "EC read error #" + std::to_string(snapshot_.readErrorCount));
+        AppendEmergencyLog(timestampStr, "EC-BUS FAULT: Telemetry read failed (#" +
+                                             std::to_string(snapshot_.readErrorCount) + ") — standby fail-safe armed");
         if (snapshot_.readErrorCount >= config_.maxReadErrors) {
             AppendLog(timestampStr, "MaxReadErrors reached -> reverting to BIOS mode (0x80).");
+            AppendEmergencyLog(timestampStr, "EMERGENCY: MaxReadErrors exceeded -> forcing BIOS 0x80 recovery");
             snapshot_.currentMode = FanMode::Bios;
             WriteFanCommand("ErrorFailSafe", 0, 0x80, timestampStr);
             if (config_.dualFanIndependent || !snapshot_.manualFansLinked) {
@@ -293,6 +389,7 @@ bool SmartCurveEngine::StepCycle(const std::string& timestampStr) {
             }
             snapshot_.readErrorCount = 0;
         }
+        wasEmergencyActive_ = true;
         return false;
     }
 
@@ -301,6 +398,8 @@ bool SmartCurveEngine::StepCycle(const std::string& timestampStr) {
     snapshot_.fan2Ctrl = raw.fan2Ctrl;
     snapshot_.fan1Rpm = raw.fan1Rpm;
     snapshot_.fan2Rpm = raw.fan2Rpm;
+    snapshot_.fan1PeakRpm = std::max(snapshot_.fan1PeakRpm, raw.fan1Rpm);
+    snapshot_.fan2PeakRpm = std::max(snapshot_.fan2PeakRpm, raw.fan2Rpm);
 
     int maxTemp = 0;
     int imaxTemp = 0;
@@ -322,9 +421,21 @@ bool SmartCurveEngine::StepCycle(const std::string& timestampStr) {
                 s.rawTempC >= off.hystMin && s.rawTempC <= off.hystMax) {
                 effectiveOffset = 0;
             }
+            s.appliedOffset = effectiveOffset;
             s.biasedTempC = config_.showBiasedTemps ? (s.rawTempC - effectiveOffset) : s.rawTempC;
+            if (prevSensorTemps_[static_cast<size_t>(i)] > 0) {
+                if (s.biasedTempC > prevSensorTemps_[static_cast<size_t>(i)]) s.trendDir = 1;
+                else if (s.biasedTempC < prevSensorTemps_[static_cast<size_t>(i)]) s.trendDir = -1;
+                else s.trendDir = 0;
+            } else {
+                s.trendDir = 0;
+            }
+            prevSensorTemps_[static_cast<size_t>(i)] = s.biasedTempC;
+            s.peakTempC = std::max(s.peakTempC, s.biasedTempC);
         } else {
+            s.appliedOffset = config_.sensorOffsets[static_cast<size_t>(i)].offs;
             s.biasedTempC = 0;
+            s.trendDir = 0;
         }
 
         if (s.active && !s.ignored && s.biasedTempC < 128) {
@@ -341,6 +452,71 @@ bool SmartCurveEngine::StepCycle(const std::string& timestampStr) {
     snapshot_.iMaxTemp = imaxTemp;
     snapshot_.fan1TargetTempC = (config_.fan1SensorSource == "cpu" && cpuTemp > 0) ? cpuTemp : maxTemp;
     snapshot_.fan2TargetTempC = (config_.fan2SensorSource == "gpu" && gpuTemp > 0) ? gpuTemp : maxTemp;
+
+    const int manExitInternalC = ToInternalCelsius(config_.manModeExit, config_.fahrenheit);
+    const int highWarnInternalC = ToInternalCelsius(config_.iconLevels[1], config_.fahrenheit);
+    const int redIconInternalC = ToInternalCelsius(config_.iconLevels[2], config_.fahrenheit);
+    const int criticalThreshC = std::min(manExitInternalC, redIconInternalC);
+
+    snapshot_.overheatAlert = (maxTemp > 0) && (maxTemp >= criticalThreshC);
+    snapshot_.criticalThermalEvent = snapshot_.overheatAlert;
+
+    // Screen-space glitch threshold (triggers at high temp threshold iconLevels[1] and scales up)
+    if (maxTemp > 0 && maxTemp >= highWarnInternalC) {
+        snapshot_.glitchActive = true;
+        const float denom = static_cast<float>(std::max(5, (criticalThreshC + 8) - highWarnInternalC));
+        const float norm = std::clamp(static_cast<float>(maxTemp - highWarnInternalC) / denom, 0.0f, 1.0f);
+        snapshot_.glitchIntensity = 0.28f + 0.72f * norm;
+    } else {
+        snapshot_.glitchActive = false;
+        snapshot_.glitchIntensity = 0.0f;
+    }
+
+    // Fan hardware stall detection: active fan command (or high temp under BIOS) reporting 0 RPM
+    const bool f1ShouldSpin = (raw.fan1Ctrl > 0 && raw.fan1Ctrl != 0x80) ||
+                              (raw.fan1Ctrl == 0x80 && maxTemp >= highWarnInternalC);
+    const bool f2ShouldSpin = (fanCount_ >= 2) &&
+                              (!snapshot_.manualFansLinked || config_.dualFanIndependent) &&
+                              ((raw.fan2Ctrl > 0 && raw.fan2Ctrl != 0x80) ||
+                               (raw.fan2Ctrl == 0x80 && maxTemp >= highWarnInternalC));
+    const bool f1Stalled = f1ShouldSpin && (raw.fan1Rpm == 0);
+    const bool f2Stalled = f2ShouldSpin && (raw.fan2Rpm == 0);
+    if (f1Stalled || f2Stalled) {
+        fanStallCycles_++;
+    } else {
+        fanStallCycles_ = 0;
+    }
+
+    snapshot_.fanHardwareFailure = (fanStallCycles_ >= 2);
+    snapshot_.emergencyActive = snapshot_.criticalThermalEvent || snapshot_.fanHardwareFailure;
+    if (snapshot_.emergencyActive) {
+        const int dispCrit = FromInternalCelsius(criticalThreshC, config_.fahrenheit);
+        const int dispNow = FromInternalCelsius(maxTemp, config_.fahrenheit);
+        const char* uTag = config_.fahrenheit ? "F" : "C";
+        if (snapshot_.criticalThermalEvent && snapshot_.fanHardwareFailure) {
+            snapshot_.emergencyReason = "CRITICAL THERMAL + FAN STALL (" +
+                                        std::to_string(dispNow) + uTag + " / F1:" + std::to_string(raw.fan1Rpm) + " RPM)";
+        } else if (snapshot_.fanHardwareFailure) {
+            snapshot_.emergencyReason = "FAN HARDWARE FAILURE · STALLED AT 0 RPM (CMD " +
+                                        FormatHexByte(f1Stalled ? raw.fan1Ctrl : raw.fan2Ctrl) + ")";
+        } else {
+            snapshot_.emergencyReason = "CRITICAL THERMAL EVENT · " + std::to_string(dispNow) + uTag +
+                                        " >= " + std::to_string(dispCrit) + uTag + " LIMIT";
+        }
+        std::ostringstream elog;
+        elog << (snapshot_.fanHardwareFailure ? "FAULT " : "CRIT  ")
+             << "MAX=" << dispNow << uTag << " [" << snapshot_.sensors[static_cast<size_t>(imaxTemp)].name << "] "
+             << "F1=" << FormatHexByte(raw.fan1Ctrl) << "(" << raw.fan1Rpm << "rpm) "
+             << "F2=" << FormatHexByte(raw.fan2Ctrl) << "(" << raw.fan2Rpm << "rpm)";
+        AppendEmergencyLog(timestampStr, elog.str());
+        wasEmergencyActive_ = true;
+    } else {
+        if (wasEmergencyActive_) {
+            AppendEmergencyLog(timestampStr, "RECOVERY: Thermal & fan telemetry back inside nominal envelope.");
+            wasEmergencyActive_ = false;
+        }
+        snapshot_.emergencyReason.clear();
+    }
 
     // Rolling 60-sample sparkline ring buffers
     auto pushHistory = [](std::vector<int>& buf, int val) {
@@ -519,6 +695,16 @@ void SmartCurveEngine::AppendLog(const std::string& timestampStr, const std::str
         snapshot_.logs.erase(snapshot_.logs.begin());
     }
     snapshot_.pendingFileLogs.push_back(std::move(line));
+}
+
+void SmartCurveEngine::AppendEmergencyLog(const std::string& timestampStr, const std::string& text) {
+    if (text.empty()) return;
+    std::string line = timestampStr.empty() ? text : ("[" + timestampStr + "] " + text);
+    snapshot_.emergencyLog.push_back(line);
+    if (snapshot_.emergencyLog.size() > 40) {
+        snapshot_.emergencyLog.erase(snapshot_.emergencyLog.begin());
+    }
+    AppendLog(timestampStr, "[EMERGENCY] " + text);
 }
 
 } // namespace tpfan

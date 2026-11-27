@@ -29,6 +29,7 @@
 #define IDM_TRAY_SHOW          5010
 #define IDM_TRAY_HIDE          5030
 #define IDM_TRAY_TOGGLE_UI     5035
+#define IDM_TRAY_MINI_HUD      5036
 #define IDM_TRAY_BLUETOOTH     5040
 #define IDM_TRAY_BIOS          5001
 #define IDM_TRAY_SMART1        5003

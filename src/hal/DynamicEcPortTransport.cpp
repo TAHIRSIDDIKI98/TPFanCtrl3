@@ -158,6 +158,10 @@ bool DynamicEcPortTransport::TryInitPawnIO() {
         EmitDebug("PawnIO module '" + loadedModuleName + "' rejected PIO status probe on EC port.");
         pawnClose_(pawnHandle_);
         pawnHandle_ = nullptr;
+        pawnOpen_ = nullptr;
+        pawnLoad_ = nullptr;
+        pawnExec_ = nullptr;
+        pawnClose_ = nullptr;
         FreeLibrary(mod);
         dllHandle_ = nullptr;
         return false;
@@ -377,7 +381,7 @@ bool DynamicEcPortTransport::ReadTelemetry(EcRawState& outState) {
         if (!ReadByteFromEC(memMap_.fanSpeedHighReg, hi2)) return false;
         lastFan2Rpm_ = DecodeTachometerRpm(lo2, hi2, lastFan2Rpm_, memMap_.rpmGlitchThreshold);
         outState.fan2Rpm = lastFan2Rpm_;
-        ReadByteFromEC(memMap_.fanCtrlReg, outState.fan2Ctrl);
+        if (!ReadByteFromEC(memMap_.fanCtrlReg, outState.fan2Ctrl)) return false;
     }
 
     if (!WriteByteToEC(memMap_.fanSwitchReg, 0x00)) return false;
@@ -448,9 +452,9 @@ bool DynamicEcPortTransport::ToggleBluetooth(bool edr) {
     uint8_t cur = 0;
     if (!ReadByteFromEC(offset, cur)) return false;
     const uint8_t next = (cur & mask) ? ((cur - mask) | anyway) : ((cur + mask) | anyway);
-    WriteByteToEC(offset, next);
+    if (!WriteByteToEC(offset, next)) return false;
     uint8_t verify = 0;
-    ReadByteFromEC(offset, verify);
+    if (!ReadByteFromEC(offset, verify)) return false;
     return (verify & mask) != 0;
 }
 

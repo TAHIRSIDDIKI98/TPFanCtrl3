@@ -230,6 +230,18 @@ void TestFileLoggerPersistenceAndRotation() {
     }
     assert(fs::exists(logger.LogFilePath() + ".bak"));
 
+    // Trigger CSV rotation and confirm the newly rotated CSV starts with the column header
+    for (int i = 0; i < 6; ++i) {
+        logger.AppendCsvRows({"11/27/2026 03:55:10;50;0;0;42;0;0;30;0;32;33;35;0;2200/2400;2/2;50;"}, true, false);
+    }
+    assert(fs::exists(logger.CsvFilePath() + ".bak"));
+    {
+        std::ifstream csvIn(logger.CsvFilePath());
+        std::string firstLine;
+        std::getline(csvIn, firstLine);
+        assert(firstLine.rfind("Timestamp;", 0) == 0);
+    }
+
     fs::remove_all(tmpDir, ec);
 }
 
@@ -270,6 +282,230 @@ void TestEngineCycleSafetyAndLidSwitch() {
     assert(engine.Snapshot().currentMode == FanMode::Bios);
 }
 
+void TestSensorHeatmapPeaksTrendsAndOffsets() {
+    const auto& p1 = ModelDatabase::DefaultModel();
+    AppConfig cfg = IniConfig::CreateDefault();
+    ModelDatabase::ApplyModelPreset(cfg, p1, ThermalProfileKind::Balanced);
+    cfg.iconLevels = {55, 65, 78};
+    cfg.manModeExit = 80;
+
+    auto virt = std::make_shared<VirtualEcTransport>(p1);
+    virt->Initialize();
+    SmartCurveEngine engine(cfg, virt);
+
+    virt->SetWorkload(20, 10, 22);
+    engine.SetSandboxWorkloadState(virt->CpuLoadPct(), virt->GpuLoadPct(), virt->AmbientC());
+    assert(engine.Snapshot().simCpuLoadPct == 20);
+    assert(engine.Snapshot().simGpuLoadPct == 10);
+    assert(engine.Snapshot().simAmbientC == 22);
+
+    engine.StepCycle("11/27/2026 04:00:00");
+    const int baseCpu = engine.Snapshot().sensors[0].biasedTempC;
+
+    // Heat up to trigger rising trend, peak-hold, and overheatAlert
+    virt->SetWorkload(100, 100, 38);
+    for (int i = 0; i < 10; ++i) {
+        engine.StepCycle("11/27/2026 04:00:05");
+    }
+    assert(engine.Snapshot().sensors[0].biasedTempC > baseCpu);
+    assert(engine.Snapshot().sensors[0].peakTempC >= engine.Snapshot().sensors[0].biasedTempC);
+    assert(engine.Snapshot().sensors[0].trendDir >= 0);
+    assert(engine.Snapshot().fan1PeakRpm >= engine.Snapshot().fan1Rpm);
+    assert(engine.Snapshot().overheatAlert);
+
+    const int peakBeforeCool = engine.Snapshot().sensors[0].peakTempC;
+
+    // AdjustSensorOffset clamps at [-15, 15] and lowers biased reading when positive
+    engine.AdjustSensorOffset(0, +25);
+    assert(engine.Config().sensorOffsets[0].offs == 15);
+    engine.StepCycle("11/27/2026 04:00:10");
+    assert(engine.Snapshot().sensors[0].appliedOffset == 15);
+
+    engine.AdjustSensorOffset(0, -50);
+    assert(engine.Config().sensorOffsets[0].offs == -15);
+    engine.AdjustSensorOffset(0, +15);
+    assert(engine.Config().sensorOffsets[0].offs == 0);
+
+    // Cool down -> peak-hold stays high until ResetPeaks(), trendDir turns negative
+    virt->SetWorkload(5, 5, 18);
+    for (int i = 0; i < 12; ++i) {
+        engine.StepCycle("11/27/2026 04:00:20");
+    }
+    assert(engine.Snapshot().sensors[0].peakTempC >= peakBeforeCool);
+    assert(engine.Snapshot().sensors[0].trendDir <= 0);
+    assert(!engine.Snapshot().overheatAlert);
+
+    engine.ResetPeaks();
+    assert(engine.Snapshot().sensors[0].peakTempC == engine.Snapshot().sensors[0].biasedTempC);
+
+    engine.SetTransport(virt, true);
+    assert(engine.Snapshot().sandboxActive);
+    engine.SetLastSavedIniTime("11/27/2026 04:00:25");
+    assert(engine.Snapshot().lastSavedIniTime == "11/27/2026 04:00:25");
+}
+
+void TestAutoPowerSwitchingAndIniRoundTrip() {
+    const auto* p1 = ModelDatabase::FindById("p1-gen7-9-ultra");
+    assert(p1 != nullptr);
+
+    AppConfig cfg = IniConfig::CreateDefault();
+    ModelDatabase::ApplyModelPreset(cfg, *p1, ThermalProfileKind::Balanced);
+    cfg.autoPowerSwitch = true;
+    cfg.acThermalProfile = ThermalProfileKind::Performance;
+    cfg.batteryThermalProfile = ThermalProfileKind::Whisper;
+    cfg.uiStyle = UiStyle::MiniHud;
+    cfg.ignoreSensors = "pci,xc3";
+    cfg.sensorOffsets[0].offs = 3;
+    cfg.log2File = true;
+    cfg.transportPreference = TransportTier::Auto;
+
+    const std::string ini = IniConfig::Serialize(cfg, p1);
+    const AppConfig parsed = IniConfig::Parse(ini);
+    assert(parsed.autoPowerSwitch == true);
+    assert(parsed.acThermalProfile == ThermalProfileKind::Performance);
+    assert(parsed.batteryThermalProfile == ThermalProfileKind::Whisper);
+    assert(parsed.uiStyle == UiStyle::MiniHud);
+    assert(parsed.sensorOffsets[0].offs == 3);
+    assert(parsed.ignoreSensors == "pci,xc3");
+
+    auto virt = std::make_shared<VirtualEcTransport>(*p1);
+    virt->Initialize();
+    SmartCurveEngine engine(parsed, virt);
+
+    // Battery transition switches to Whisper while preserving custom offsets & ignoreSensors
+    assert(engine.SetPowerSource(false, *p1));
+    assert(!engine.Snapshot().onAcPower);
+    assert(engine.Config().thermalProfile == ThermalProfileKind::Whisper);
+    assert(engine.Config().sensorOffsets[0].offs == 3);
+    assert(engine.Config().ignoreSensors == "pci,xc3");
+    assert(engine.Config().log2File == true);
+    assert(engine.Config().uiStyle == UiStyle::MiniHud);
+
+    // Repeating same power state does not re-trigger
+    assert(!engine.SetPowerSource(false, *p1));
+
+    // AC transition switches to Performance while preserving custom settings
+    assert(engine.SetPowerSource(true, *p1));
+    assert(engine.Snapshot().onAcPower);
+    assert(engine.Config().thermalProfile == ThermalProfileKind::Performance);
+    assert(engine.Config().sensorOffsets[0].offs == 3);
+    assert(engine.Config().ignoreSensors == "pci,xc3");
+}
+
+void TestEmergencyProtocolAndGlitchTrigger() {
+    const auto& p1 = ModelDatabase::DefaultModel();
+    AppConfig cfg = IniConfig::CreateDefault();
+    ModelDatabase::ApplyModelPreset(cfg, p1, ThermalProfileKind::Balanced);
+    cfg.iconLevels = {55, 72, 80};
+    cfg.manModeExit = 78;
+    cfg.maxReadErrors = 3;
+
+    auto virt = std::make_shared<VirtualEcTransport>(p1);
+    virt->Initialize();
+    SmartCurveEngine engine(cfg, virt);
+
+    // Nominal cool idle -> no glitch, no emergency
+    virt->SetWorkload(10, 5, 22);
+    for (int i = 0; i < 6; ++i) {
+        engine.StepCycle("11/27/2026 04:55:00");
+    }
+    assert(!engine.Snapshot().glitchActive);
+    assert(engine.Snapshot().glitchIntensity == 0.0f);
+    assert(!engine.Snapshot().emergencyActive);
+
+    // High temp (> 72C) -> triggers screen-space glitch shader & critical thermal Emergency Protocol (>= 78C)
+    virt->SetWorkload(100, 100, 38);
+    for (int i = 0; i < 12; ++i) {
+        engine.StepCycle("11/27/2026 04:55:05");
+    }
+    assert(engine.Snapshot().glitchActive);
+    assert(engine.Snapshot().glitchIntensity >= 0.28f);
+    assert(engine.Snapshot().criticalThermalEvent);
+    assert(engine.Snapshot().emergencyActive);
+    assert(!engine.Snapshot().emergencyLog.empty());
+    assert(!engine.Snapshot().emergencyReason.empty());
+
+    // Cool back down -> glitch & thermal emergency clear, recovery logged
+    virt->SetWorkload(5, 5, 18);
+    for (int i = 0; i < 16; ++i) {
+        engine.StepCycle("11/27/2026 04:55:15");
+    }
+    assert(!engine.Snapshot().glitchActive);
+    assert(!engine.Snapshot().criticalThermalEvent);
+    assert(!engine.Snapshot().emergencyActive);
+
+    // Fan stall hardware fault (>= 2 consecutive zero-RPM active cycles) triggers Emergency Protocol
+    engine.SetMode(FanMode::Manual);
+    engine.SetFanManualLevel(0, 5);
+    engine.StepCycle("11/27/2026 04:55:20");
+    virt->InjectFanFault(true);
+    engine.StepCycle("11/27/2026 04:55:22");
+    engine.StepCycle("11/27/2026 04:55:24");
+    assert(engine.Snapshot().fanHardwareFailure);
+    assert(engine.Snapshot().emergencyActive);
+
+    // Restore fan health -> clears stall
+    virt->InjectFanFault(false);
+    engine.StepCycle("11/27/2026 04:55:26");
+    assert(!engine.Snapshot().fanHardwareFailure);
+    assert(!engine.Snapshot().emergencyActive);
+
+    // EC read error triggers Emergency Protocol immediately
+    virt->InjectReadError(true);
+    assert(!engine.StepCycle("11/27/2026 04:55:28"));
+    assert(engine.Snapshot().emergencyActive);
+    assert(engine.Snapshot().fanHardwareFailure);
+}
+
+void TestFahrenheitConversionAndSingleFanStallGuard() {
+    const auto* t14 = ModelDatabase::FindById("t14-t14s-gen5-7-ultra");
+    assert(t14 != nullptr && t14->fanCount == 1);
+
+    // 1. Unit conversion C -> F -> C and preset preservation in Fahrenheit mode
+    AppConfig cfg = IniConfig::CreateDefault();
+    ModelDatabase::ApplyModelPreset(cfg, *t14, ThermalProfileKind::Balanced);
+    const int origExitC = cfg.manModeExit;
+    const int origStep0C = cfg.smartLevels1.front().tempC;
+
+    IniConfig::ConvertTemperatureUnit(cfg, true);
+    assert(cfg.fahrenheit);
+    assert(cfg.manModeExit > 120);
+    assert(cfg.smartLevels1.front().tempC >= 100);
+
+    // Switching preset while in Fahrenheit must keep Fahrenheit values
+    ModelDatabase::ApplyModelPreset(cfg, *t14, ThermalProfileKind::Whisper);
+    assert(cfg.fahrenheit);
+    assert(cfg.smartLevels1.front().tempC >= 110);
+
+    const std::string fIni = IniConfig::Serialize(cfg, t14);
+    const AppConfig fParsed = IniConfig::Parse(fIni);
+    assert(fParsed.fahrenheit);
+    assert(fParsed.smartLevels1.front().tempC == cfg.smartLevels1.front().tempC);
+
+    ModelDatabase::ApplyModelPreset(cfg, *t14, ThermalProfileKind::Balanced);
+    IniConfig::ConvertTemperatureUnit(cfg, false);
+    assert(!cfg.fahrenheit);
+    assert(cfg.manModeExit == origExitC);
+    assert(cfg.smartLevels1.front().tempC == origStep0C);
+
+    // 2. Single-fan ThinkPad must NOT trigger false Fan 2 stall even when manualFansLinked == false
+    cfg.manualFansLinked = false;
+    auto virtSingle = std::make_shared<VirtualEcTransport>(*t14);
+    virtSingle->Initialize();
+    SmartCurveEngine singleEngine(cfg, virtSingle);
+    singleEngine.SetFanCount(t14->fanCount);
+    singleEngine.SetMode(FanMode::Manual);
+    singleEngine.SetFanManualLevel(0, 4);
+    singleEngine.SetFanManualLevel(1, 4);
+    for (int i = 0; i < 4; ++i) {
+        singleEngine.StepCycle("11/27/2026 05:10:00");
+    }
+    assert(singleEngine.Snapshot().fan1Rpm > 0);
+    assert(singleEngine.Snapshot().fan2Rpm == 0);
+    assert(!singleEngine.Snapshot().fanHardwareFailure);
+    assert(!singleEngine.Snapshot().emergencyActive);
+}
+
 } // namespace
 
 int main() {
@@ -280,6 +516,10 @@ int main() {
     TestIndependentDualFanSlidersAndHistory();
     TestFileLoggerPersistenceAndRotation();
     TestEngineCycleSafetyAndLidSwitch();
+    TestSensorHeatmapPeaksTrendsAndOffsets();
+    TestAutoPowerSwitchingAndIniRoundTrip();
+    TestEmergencyProtocolAndGlitchTrigger();
+    TestFahrenheitConversionAndSingleFanStallGuard();
     std::cout << "All TPFanCtrl3 C++20 core unit tests passed.\n";
     return 0;
 }

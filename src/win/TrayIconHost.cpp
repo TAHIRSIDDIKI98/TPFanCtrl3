@@ -191,7 +191,9 @@ void TrayIconHost::ShowContextMenu(HWND ownerHwnd, const TelemetrySnapshot& snap
     AppendMenuW(menu, MF_STRING, IDM_TRAY_SHOW, L"Show Console");
     AppendMenuW(menu, MF_STRING, IDM_TRAY_HIDE, L"Minimize to Tray");
     AppendMenuW(menu, MF_STRING, IDM_TRAY_TOGGLE_UI,
-                cfg.uiStyle == UiStyle::ModernDark ? L"Switch to Classic Dialog" : L"Switch to Modern Dark Console");
+                cfg.uiStyle == UiStyle::ClassicDialog ? L"Switch to Modern Dark Console" : L"Switch to Classic Dialog");
+    AppendMenuW(menu, MF_STRING | (cfg.uiStyle == UiStyle::MiniHud ? MF_CHECKED : 0),
+                IDM_TRAY_MINI_HUD, L"Compact Floating Mini-HUD");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
     AppendMenuW(menu, MF_STRING | (snap.currentMode == FanMode::Bios ? MF_CHECKED : 0),

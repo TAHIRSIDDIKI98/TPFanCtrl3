@@ -31,6 +31,10 @@ void VirtualEcTransport::InjectReadError(bool failNextRead) {
     failNextRead_ = failNextRead;
 }
 
+void VirtualEcTransport::InjectFanFault(bool stallFan1) {
+    fan1Stalled_ = stallFan1;
+}
+
 int VirtualEcTransport::LevelToRpm(int level, int maxRpm, int tempC) {
     if (maxRpm <= 0) return 0;
     if (level == 0x80) {
@@ -52,7 +56,7 @@ bool VirtualEcTransport::ReadTelemetry(EcRawState& outState) {
         return false;
     }
 
-    const int fan1Rpm = LevelToRpm(fan1Ctrl_, profile_.maxSafeRpm1, static_cast<int>(cpuTempC_));
+    const int fan1Rpm = fan1Stalled_ ? 0 : LevelToRpm(fan1Ctrl_, profile_.maxSafeRpm1, static_cast<int>(cpuTempC_));
     const int fan2Rpm = (profile_.fanCount >= 2)
                             ? LevelToRpm(fan2Ctrl_, profile_.maxSafeRpm2, static_cast<int>(gpuTempC_))
                             : 0;

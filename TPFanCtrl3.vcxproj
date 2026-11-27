@@ -55,7 +55,7 @@
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
-      <AdditionalDependencies>d2d1.lib;dwrite.lib;dwmapi.lib;wbemuuid.lib;ole32.lib;oleaut32.lib;powrprof.lib;comctl32.lib;comdlg32.lib;advapi32.lib;shell32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>d2d1.lib;d3d11.lib;dxgi.lib;d3dcompiler.lib;dxguid.lib;dwrite.lib;dwmapi.lib;wbemuuid.lib;ole32.lib;oleaut32.lib;powrprof.lib;comctl32.lib;comdlg32.lib;advapi32.lib;shell32.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)'=='Release'">
@@ -73,7 +73,7 @@
       <SubSystem>Windows</SubSystem>
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
       <OptimizeReferences>true</OptimizeReferences>
-      <AdditionalDependencies>d2d1.lib;dwrite.lib;dwmapi.lib;wbemuuid.lib;ole32.lib;oleaut32.lib;powrprof.lib;comctl32.lib;comdlg32.lib;advapi32.lib;shell32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>d2d1.lib;d3d11.lib;dxgi.lib;d3dcompiler.lib;dxguid.lib;dwrite.lib;dwmapi.lib;wbemuuid.lib;ole32.lib;oleaut32.lib;powrprof.lib;comctl32.lib;comdlg32.lib;advapi32.lib;shell32.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
@@ -87,7 +87,9 @@
     <ClCompile Include="src\hal\DynamicEcPortTransport.cpp" />
     <ClCompile Include="src\win\TrayIconHost.cpp" />
     <ClCompile Include="src\win\ClassicDialogWindow.cpp" />
+    <ClCompile Include="src\win\MiniHudWindow.cpp" />
     <ClCompile Include="src\win\ModernConsoleWindow.cpp" />
+    <ClCompile Include="src\win\ThermalGlitchEffect.cpp" />
     <ClCompile Include="src\win\main.cpp" />
   </ItemGroup>
   <ItemGroup>
@@ -103,7 +105,9 @@
     <ClInclude Include="src\hal\DynamicEcPortTransport.hpp" />
     <ClInclude Include="src\win\TrayIconHost.hpp" />
     <ClInclude Include="src\win\ClassicDialogWindow.hpp" />
+    <ClInclude Include="src\win\MiniHudWindow.hpp" />
     <ClInclude Include="src\win\ModernConsoleWindow.hpp" />
+    <ClInclude Include="src\win\ThermalGlitchEffect.hpp" />
     <ClInclude Include="res\resource.h" />
   </ItemGroup>
   <ItemGroup>

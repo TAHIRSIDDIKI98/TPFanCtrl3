@@ -3,6 +3,7 @@
 #include "../core/Types.hpp"
 #include "ClassicDialogWindow.hpp"
 
+#include <array>
 #include <optional>
 #include <string>
 #include <vector>
@@ -15,8 +16,11 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#include <d2d1.h>
+#include <d2d1_1.h>
+#include <d3d11.h>
+#include <dxgi1_2.h>
 #include <dwrite.h>
+#include "ThermalGlitchEffect.hpp"
 #endif
 
 namespace tpfan {
@@ -38,8 +42,10 @@ public:
     HWND Hwnd() const { return hwnd_; }
 
 private:
-    enum class StageTab { Curves = 0, Catalog = 1, IniValidator = 2 };
-    enum class DragTarget { None = 0, Fan1Slider, Fan2Slider, CurveNode };
+    static constexpr UINT_PTR kAnimTimerId = 101;
+
+    enum class StageTab { Curves = 0, Catalog = 1, IniValidator = 2, EcDiagnostics = 3 };
+    enum class DragTarget { None = 0, Fan1Slider, Fan2Slider, CurveNode, SimCpuSlider, SimGpuSlider, SimAmbSlider };
 
     struct HitRect {
         D2D1_RECT_F rect{};
@@ -61,8 +67,13 @@ private:
     LRESULT HandleMessage(UINT msg, WPARAM wp, LPARAM lp);
 
     bool CreateDeviceResources();
+    bool CreateSwapChainBitmaps();
+    void ResizeSwapChain(UINT width, UINT height);
     void DiscardDeviceResources();
+    void StepAnimation();
     void Render();
+    void RenderEmergencyProtocolOverlay(float W, float H);
+    bool IsEmergencyModalOpen() const { return snap_.emergencyActive && !emergencyDismissed_; }
     void OnPointerDown(float x, float y);
     void OnPointerMove(float x, float y);
     void OnPointerUp(float x, float y);
@@ -70,6 +81,7 @@ private:
     void OnKeyDown(WPARAM vk);
 
     void UpdateSliderFromPoint(int fanIndex, float x);
+    void UpdateSimSliderFromPoint(DragTarget target, float x);
     void UpdateCurveNodeFromPoint(float x, float y);
     int MapXToSliderLevel(float x, const D2D1_RECT_F& trackRect) const;
 
@@ -83,7 +95,8 @@ private:
     void DrawArcTachometer(
         D2D1_POINT_2F center,
         float radius,
-        int rpm,
+        float animRpm,
+        int peakRpm,
         int maxRpm,
         uint8_t ctrlByte,
         const std::wstring& title,
@@ -100,6 +113,18 @@ private:
         ID2D1SolidColorBrush* accentBrush,
         D2D1_RECT_F& outTrackRect);
 
+    void DrawSimSlider(
+        const D2D1_RECT_F& rowRect,
+        const std::string& action,
+        const std::wstring& label,
+        const std::wstring& valLabel,
+        int value,
+        int minVal,
+        int maxVal,
+        bool enabled,
+        ID2D1SolidColorBrush* accentBrush,
+        D2D1_RECT_F& outTrackRect);
+
     void DrawTextStr(
         const std::wstring& text,
         const D2D1_RECT_F& rect,
@@ -111,9 +136,16 @@ private:
     HINSTANCE hInstance_ = nullptr;
     WindowCallbacks callbacks_;
 
-    ID2D1Factory* d2dFactory_ = nullptr;
+    ID2D1Factory1* d2dFactory_ = nullptr;
     IDWriteFactory* dwFactory_ = nullptr;
-    ID2D1HwndRenderTarget* rt_ = nullptr;
+    ID3D11Device* d3dDevice_ = nullptr;
+    ID2D1Device* d2dDevice_ = nullptr;
+    ID2D1DeviceContext* rt_ = nullptr;
+    IDXGISwapChain1* swapChain_ = nullptr;
+    ID2D1Bitmap1* targetBitmap_ = nullptr;
+    ID2D1Bitmap1* sceneBitmap_ = nullptr;
+    ID2D1Effect* glitchEffect_ = nullptr;
+    ID2D1StrokeStyle* roundStroke_ = nullptr;
 
     IDWriteTextFormat* fmtUi_ = nullptr;
     IDWriteTextFormat* fmtUiBold_ = nullptr;
@@ -133,11 +165,14 @@ private:
     ID2D1SolidColorBrush* brMuted_ = nullptr;
     ID2D1SolidColorBrush* brCrimson_ = nullptr;
     ID2D1SolidColorBrush* brCrimsonGlow_ = nullptr;
+    ID2D1SolidColorBrush* brScrim_ = nullptr;
     ID2D1SolidColorBrush* brCyan_ = nullptr;
     ID2D1SolidColorBrush* brCyanGlow_ = nullptr;
     ID2D1SolidColorBrush* brYellow_ = nullptr;
     ID2D1SolidColorBrush* brYellowGlow_ = nullptr;
+    ID2D1SolidColorBrush* brAmber_ = nullptr;
     ID2D1SolidColorBrush* brMint_ = nullptr;
+    ID2D1LinearGradientBrush* brSpectrumGrad_ = nullptr;
 
     TelemetrySnapshot snap_;
     AppConfig cfg_;
@@ -156,7 +191,22 @@ private:
     std::vector<CurveNodeHit> curveNodes_;
     D2D1_RECT_F fan1TrackRect_{};
     D2D1_RECT_F fan2TrackRect_{};
+    D2D1_RECT_F simCpuTrackRect_{};
+    D2D1_RECT_F simGpuTrackRect_{};
+    D2D1_RECT_F simAmbTrackRect_{};
     D2D1_RECT_F chartRect_{};
+
+    float animFan1Rpm_ = 0.0f;
+    float animFan2Rpm_ = 0.0f;
+    std::array<float, 12> animSensorTemps_{};
+    float pulsePhase_ = 0.0f;
+    float glitchClockSec_ = 0.0f;
+    float glitchBurstIntensity_ = 0.0f;
+    float emergencyScrollPx_ = 0.0f;
+    bool emergencyDismissed_ = false;
+    bool lastEmergencyState_ = false;
+    bool lastEmergencyFault_ = false;
+    bool animRunning_ = false;
 
     DragTarget dragTarget_ = DragTarget::None;
     int dragNodeFan_ = 0;

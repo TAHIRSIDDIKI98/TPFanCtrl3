@@ -36,7 +36,7 @@ enum class TransportTier : int {
     VirtualDryRun = 3   // Offline / Safe thermal simulator
 };
 
-enum class UiStyle : int { ModernDark = 0, ClassicDialog = 1 };
+enum class UiStyle : int { ModernDark = 0, ClassicDialog = 1, MiniHud = 2 };
 
 enum class TrayColor { Gray, Blue, Yellow, Orange, Red };
 
@@ -59,6 +59,9 @@ struct SensorReading {
     std::string name = "cpu"; // 3-char label
     int rawTempC = 0;         // 0 or 128 = inactive/unavailable
     int biasedTempC = 0;
+    int peakTempC = 0;
+    int trendDir = 0;         // -1 = cooling, 0 = steady, +1 = warming
+    int appliedOffset = 0;
     bool active = false;
     bool ignored = false;
 };
@@ -157,6 +160,9 @@ struct AppConfig {
     ThermalProfileKind thermalProfile = ThermalProfileKind::Balanced;
     TransportTier transportPreference = TransportTier::Auto;
     UiStyle uiStyle = UiStyle::ModernDark;
+    bool autoPowerSwitch = true;
+    ThermalProfileKind acThermalProfile = ThermalProfileKind::Balanced;
+    ThermalProfileKind batteryThermalProfile = ThermalProfileKind::Whisper;
     std::string fan1SensorSource = "max"; // "max" or "cpu"
     std::string fan2SensorSource = "gpu"; // "max" or "gpu"
     std::vector<SmartLevelPoint> fan2SmartLevels1;
@@ -197,6 +203,8 @@ struct TelemetrySnapshot {
     uint8_t fan2Ctrl = 0x80;
     int fan1Rpm = 0;
     int fan2Rpm = 0;
+    int fan1PeakRpm = 0;
+    int fan2PeakRpm = 0;
     std::array<SensorReading, 12> sensors{};
     int maxTempC = 0;
     int fan1TargetTempC = 0;
@@ -213,6 +221,20 @@ struct TelemetrySnapshot {
     int readErrorCount = 0;
     bool isLidClosed = false;
     FanMode modeBeforeLidClose = FanMode::Smart;
+    bool onAcPower = true;
+    bool overheatAlert = false;
+    bool emergencyActive = false;
+    bool fanHardwareFailure = false;
+    bool criticalThermalEvent = false;
+    bool glitchActive = false;
+    float glitchIntensity = 0.0f;
+    std::string emergencyReason;
+    std::vector<std::string> emergencyLog;
+    bool sandboxActive = false;
+    int simCpuLoadPct = 28;
+    int simGpuLoadPct = 12;
+    int simAmbientC = 24;
+    std::string lastSavedIniTime;
     bool bluetoothEnabled = false;
     int manualSpeedInput = 0;   // legacy/primary alias (= manualSpeedFan1)
     int manualSpeedFan1 = 0;

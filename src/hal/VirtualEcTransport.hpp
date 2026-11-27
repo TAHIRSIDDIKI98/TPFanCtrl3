@@ -22,6 +22,11 @@ public:
     void SetModelProfile(const ThinkPadModelProfile& profile);
     void SetWorkload(int cpuLoadPct, int gpuLoadPct, int ambientC);
     void InjectReadError(bool failNextRead);
+    void InjectFanFault(bool stallFan1);
+    bool FanFaultInjected() const { return fan1Stalled_; }
+    int CpuLoadPct() const { return cpuLoadPct_; }
+    int GpuLoadPct() const { return gpuLoadPct_; }
+    int AmbientC() const { return ambientC_; }
 
 private:
     static int LevelToRpm(int level, int maxRpm, int tempC);
@@ -36,6 +41,7 @@ private:
     uint8_t fan2Ctrl_ = 0x80;
     bool btEnabled_ = false;
     bool failNextRead_ = false;
+    bool fan1Stalled_ = false;
 };
 
 } // namespace tpfan

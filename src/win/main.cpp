@@ -21,6 +21,7 @@
 #include "../hal/WinAcpiWmiTransport.hpp"
 #include "../../res/resource.h"
 #include "ClassicDialogWindow.hpp"
+#include "MiniHudWindow.hpp"
 #include "ModernConsoleWindow.hpp"
 #include "TrayIconHost.hpp"
 
@@ -110,6 +111,26 @@ bool WriteFileUtf8(const std::wstring& path, const std::string& content) {
     return ofs.good();
 }
 
+bool AtomicWriteIniFile(const std::wstring& path, const std::string& content) {
+    const std::wstring tmpPath = path + L".tmp";
+    if (!WriteFileUtf8(tmpPath, content)) {
+        return false;
+    }
+    if (!MoveFileExW(tmpPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(tmpPath.c_str());
+        return false;
+    }
+    return true;
+}
+
+bool DetectAcPowerOnline() {
+    SYSTEM_POWER_STATUS sps{};
+    if (GetSystemPowerStatus(&sps)) {
+        return sps.ACLineStatus != 0;
+    }
+    return true;
+}
+
 void EmitDebugTrace(tpfan::FileLogger* logger, const std::string& msg) {
     if (!logger || !logger->DebugMode()) return;
     const std::string ts = CurrentTimestampString();
@@ -189,6 +210,7 @@ void InitTransportAndEngine(
     }
 
     outEngine = std::make_unique<tpfan::SmartCurveEngine>(outConfig, outTransport);
+    outEngine->SetFanCount(outModel.fanCount);
 }
 
 // =============================================================================
@@ -248,8 +270,21 @@ DWORD WINAPI ServiceCtrlHandlerEx(DWORD control, DWORD eventType, void* /*eventD
                 std::lock_guard<std::mutex> lock(gSvc.runtimeMutex);
                 if (gSvc.engine) {
                     gSvc.engine->SetMode(gSvc.engine->Snapshot().currentMode);
+                    if (gSvc.model && gSvc.config &&
+                        gSvc.engine->SetPowerSource(DetectAcPowerOnline(), *gSvc.model)) {
+                        *gSvc.config = gSvc.engine->Config();
+                    }
                 }
                 EmitDebugTrace(gSvc.logger, "Service resumed from suspend -> re-synchronizing thermal curve.");
+            } else if (eventType == PBT_APMPOWERSTATUSCHANGE) {
+                std::lock_guard<std::mutex> lock(gSvc.runtimeMutex);
+                if (gSvc.engine && gSvc.model && gSvc.config) {
+                    const bool onAc = DetectAcPowerOnline();
+                    if (gSvc.engine->SetPowerSource(onAc, *gSvc.model)) {
+                        *gSvc.config = gSvc.engine->Config();
+                        EmitDebugTrace(gSvc.logger, std::string("Service power source changed -> ") + (onAc ? "AC" : "Battery"));
+                    }
+                }
             }
             return NO_ERROR;
         case SERVICE_CONTROL_INTERROGATE:
@@ -280,6 +315,9 @@ void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
     std::unique_ptr<tpfan::SmartCurveEngine> engine;
 
     InitTransportAndEngine(gSvc.debugMode, config, model, transport, engine, logger);
+    if (engine->SetPowerSource(DetectAcPowerOnline(), model)) {
+        config = engine->Config();
+    }
     {
         std::lock_guard<std::mutex> lock(gSvc.runtimeMutex);
         gSvc.logger = &logger;
@@ -342,11 +380,26 @@ struct AppRuntime {
     tpfan::AppConfig config;
     tpfan::ThinkPadModelProfile model;
     std::shared_ptr<tpfan::IEcTransport> transport;
+    std::shared_ptr<tpfan::IEcTransport> realTransport;
+    std::shared_ptr<tpfan::VirtualEcTransport> sandboxTransport;
     std::unique_ptr<tpfan::SmartCurveEngine> engine;
     tpfan::TrayIconHost tray;
     tpfan::ModernConsoleWindow modernWnd;
     tpfan::ClassicDialogWindow classicWnd;
+    tpfan::MiniHudWindow miniHudWnd;
+    tpfan::UiStyle lastFullUiStyle_ = tpfan::UiStyle::ModernDark;
     bool windowVisible = true;
+    bool shutdownDone = false;
+
+    void AutoSaveIni() {
+        const std::wstring iniPath = GetExeDirectoryW() + L"\\TPFanControl.ini";
+        const std::string content = tpfan::IniConfig::Serialize(config, &model);
+        if (AtomicWriteIniFile(iniPath, content)) {
+            if (engine) {
+                engine->SetLastSavedIniTime(CurrentTimestampString());
+            }
+        }
+    }
 
     void SyncAllViews() {
         FlushEngineLogsToDisk(*engine, logger, config);
@@ -356,6 +409,7 @@ struct AppRuntime {
 
         modernWnd.SyncFromState(snap, config, model, report, iniText);
         classicWnd.SyncFromState(snap, config, model);
+        miniHudWnd.SyncFromState(snap, config, model);
         tray.Update(snap, config);
     }
 
@@ -363,11 +417,14 @@ struct AppRuntime {
         if (!windowVisible) {
             modernWnd.Show(false);
             classicWnd.Show(false);
+            miniHudWnd.Show(false);
             return;
         }
         const bool showClassic = (config.uiStyle == tpfan::UiStyle::ClassicDialog);
-        modernWnd.Show(!showClassic);
+        const bool showMini = (config.uiStyle == tpfan::UiStyle::MiniHud);
+        modernWnd.Show(!showClassic && !showMini);
         classicWnd.Show(showClassic);
+        miniHudWnd.Show(showMini);
     }
 
     void ExportIniInteractive() {
@@ -384,7 +441,9 @@ struct AppRuntime {
         wchar_t filePath[MAX_PATH] = L"TPFanControl.ini";
         OPENFILENAMEW ofn{};
         ofn.lStructSize = sizeof(ofn);
-        ofn.hwndOwner = (config.uiStyle == tpfan::UiStyle::ClassicDialog) ? classicWnd.Hwnd() : modernWnd.Hwnd();
+        ofn.hwndOwner = (config.uiStyle == tpfan::UiStyle::ClassicDialog)
+            ? classicWnd.Hwnd()
+            : ((config.uiStyle == tpfan::UiStyle::MiniHud) ? miniHudWnd.Hwnd() : modernWnd.Hwnd());
         ofn.lpstrFilter = L"INI Configuration (*.ini)\0*.ini\0All Files (*.*)\0*.*\0";
         ofn.lpstrFile = filePath;
         ofn.nMaxFile = MAX_PATH;
@@ -394,6 +453,8 @@ struct AppRuntime {
         if (GetSaveFileNameW(&ofn)) {
             const std::string content = tpfan::IniConfig::Serialize(config, &model);
             if (WriteFileUtf8(filePath, content)) {
+                if (engine) engine->SetLastSavedIniTime(CurrentTimestampString());
+                SyncAllViews();
                 MessageBoxW(ofn.hwndOwner, L"TPFanControl.ini exported successfully.", L"TPFanCtrl3", MB_OK | MB_ICONINFORMATION);
             } else {
                 MessageBoxW(ofn.hwndOwner, L"Failed to write TPFanControl.ini.", L"TPFanCtrl3", MB_OK | MB_ICONERROR);
@@ -402,6 +463,8 @@ struct AppRuntime {
     }
 
     void SafeShutdown() {
+        if (shutdownDone) return;
+        shutdownDone = true;
         if (transport) {
             transport->WriteFanLevel(0, 0x80);
             if (model.fanCount >= 2) {
@@ -409,8 +472,22 @@ struct AppRuntime {
             }
             transport->Shutdown();
         }
-        FlushEngineLogsToDisk(*engine, logger, config);
+        if (realTransport && realTransport != transport) {
+            realTransport->WriteFanLevel(0, 0x80);
+            if (model.fanCount >= 2) {
+                realTransport->WriteFanLevel(1, 0x80);
+            }
+            realTransport->Shutdown();
+        }
+        if (engine) {
+            FlushEngineLogsToDisk(*engine, logger, config);
+        }
         tray.Detach();
+        if (msgHostHwnd && config.hotkeys) {
+            for (int hk = 1; hk <= 5; ++hk) {
+                UnregisterHotKey(msgHostHwnd, hk);
+            }
+        }
         if (lidNotify) {
             UnregisterPowerSettingNotification(lidNotify);
             lidNotify = nullptr;
@@ -475,6 +552,15 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 EmitDebugTrace(&app->logger, "Desktop PBT_APMSUSPEND -> restored BIOS (0x80) control.");
             } else if (wp == PBT_APMRESUMEAUTOMATIC || wp == PBT_APMRESUMESUSPEND) {
                 app->engine->SetMode(app->engine->Snapshot().currentMode);
+                if (app->engine->SetPowerSource(DetectAcPowerOnline(), app->model)) {
+                    app->config = app->engine->Config();
+                }
+                app->engine->StepCycle(CurrentTimestampString());
+                app->SyncAllViews();
+            } else if (wp == PBT_APMPOWERSTATUSCHANGE) {
+                if (app->engine->SetPowerSource(DetectAcPowerOnline(), app->model)) {
+                    app->config = app->engine->Config();
+                }
                 app->engine->StepCycle(CurrentTimestampString());
                 app->SyncAllViews();
             }
@@ -500,30 +586,54 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     app->ApplyVisibility();
                     break;
                 case IDM_TRAY_TOGGLE_UI:
-                    app->config.uiStyle = (app->config.uiStyle == tpfan::UiStyle::ModernDark)
-                        ? tpfan::UiStyle::ClassicDialog
-                        : tpfan::UiStyle::ModernDark;
+                    if (app->config.uiStyle == tpfan::UiStyle::MiniHud) {
+                        app->config.uiStyle = app->lastFullUiStyle_;
+                    } else {
+                        app->config.uiStyle = (app->config.uiStyle == tpfan::UiStyle::ModernDark)
+                            ? tpfan::UiStyle::ClassicDialog
+                            : tpfan::UiStyle::ModernDark;
+                        app->lastFullUiStyle_ = app->config.uiStyle;
+                    }
+                    app->engine->UpdateConfig(app->config);
+                    app->AutoSaveIni();
+                    app->windowVisible = true;
+                    app->ApplyVisibility();
+                    app->SyncAllViews();
+                    break;
+                case IDM_TRAY_MINI_HUD:
+                    if (app->config.uiStyle == tpfan::UiStyle::MiniHud) {
+                        app->config.uiStyle = app->lastFullUiStyle_;
+                    } else {
+                        app->lastFullUiStyle_ = app->config.uiStyle;
+                        app->config.uiStyle = tpfan::UiStyle::MiniHud;
+                    }
+                    app->engine->UpdateConfig(app->config);
+                    app->AutoSaveIni();
                     app->windowVisible = true;
                     app->ApplyVisibility();
                     app->SyncAllViews();
                     break;
                 case IDM_TRAY_BIOS:
                     app->engine->SetMode(tpfan::FanMode::Bios);
+                    app->AutoSaveIni();
                     app->engine->StepCycle(CurrentTimestampString());
                     app->SyncAllViews();
                     break;
                 case IDM_TRAY_SMART1:
                     app->engine->SetSmartProfile(0);
+                    app->AutoSaveIni();
                     app->engine->StepCycle(CurrentTimestampString());
                     app->SyncAllViews();
                     break;
                 case IDM_TRAY_SMART2:
                     app->engine->SetSmartProfile(1);
+                    app->AutoSaveIni();
                     app->engine->StepCycle(CurrentTimestampString());
                     app->SyncAllViews();
                     break;
                 case IDM_TRAY_MANUAL:
                     app->engine->SetMode(tpfan::FanMode::Manual);
+                    app->AutoSaveIni();
                     app->engine->StepCycle(CurrentTimestampString());
                     app->SyncAllViews();
                     break;
@@ -637,6 +747,20 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR cmdLine, int) {
     AppRuntime app;
     app.hInstance = hInstance;
     InitTransportAndEngine(debugMode, app.config, app.model, app.transport, app.engine, app.logger);
+    app.realTransport = app.transport;
+    if (auto virtPtr = std::dynamic_pointer_cast<tpfan::VirtualEcTransport>(app.transport)) {
+        app.sandboxTransport = virtPtr;
+        app.engine->SetSandboxWorkloadState(
+            app.sandboxTransport->CpuLoadPct(),
+            app.sandboxTransport->GpuLoadPct(),
+            app.sandboxTransport->AmbientC());
+    }
+    if (app.engine->SetPowerSource(DetectAcPowerOnline(), app.model)) {
+        app.config = app.engine->Config();
+    }
+    app.lastFullUiStyle_ = (app.config.uiStyle == tpfan::UiStyle::ClassicDialog)
+        ? tpfan::UiStyle::ClassicDialog
+        : tpfan::UiStyle::ModernDark;
 
     WNDCLASSEXW hostWc{};
     hostWc.cbSize = sizeof(hostWc);
@@ -661,17 +785,20 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR cmdLine, int) {
     tpfan::WindowCallbacks cb;
     cb.onSetMode = [&](tpfan::FanMode m) {
         app.engine->SetMode(m);
+        app.AutoSaveIni();
         app.engine->StepCycle(CurrentTimestampString());
         app.SyncAllViews();
     };
     cb.onSetSmartProfile = [&](int idx) {
         app.engine->SetSmartProfile(idx);
+        app.AutoSaveIni();
         app.engine->StepCycle(CurrentTimestampString());
         app.SyncAllViews();
     };
     cb.onSetManualLevel = [&](int lvl) {
         app.engine->SetManualLevel(lvl);
         app.config.manFanSpeed = lvl;
+        app.AutoSaveIni();
         app.SyncAllViews();
     };
     cb.onSetFanManualLevel = [&](int fanIndex, int lvl) {
@@ -679,6 +806,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR cmdLine, int) {
         app.config.manFanSpeed = app.engine->Snapshot().manualSpeedFan1;
         app.config.manFanSpeed2 = app.engine->Snapshot().manualSpeedFan2;
         app.engine->SetMode(tpfan::FanMode::Manual);
+        app.AutoSaveIni();
         app.engine->StepCycle(CurrentTimestampString());
         app.SyncAllViews();
     };
@@ -686,38 +814,175 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR cmdLine, int) {
         app.engine->SetManualFansLinked(linked);
         app.config.manualFansLinked = linked;
         app.config.manFanSpeed2 = app.engine->Snapshot().manualSpeedFan2;
+        app.AutoSaveIni();
         app.SyncAllViews();
     };
     cb.onSetShowAll = [&](bool showAll) {
         app.config.showAll = showAll;
         app.engine->SetShowAll(showAll);
+        app.AutoSaveIni();
         app.SyncAllViews();
     };
     cb.onToggleIgnoreSensor = [&](const std::string& sensorName) {
         app.config.ignoreSensors = app.engine->ToggleIgnoreSensor(sensorName);
+        app.AutoSaveIni();
         app.engine->StepCycle(CurrentTimestampString());
         app.SyncAllViews();
     };
-    cb.onSetFahrenheit = [&](bool fahrenheit) {
-        app.config.fahrenheit = fahrenheit;
+    cb.onAdjustSensorOffset = [&](int sensorIdx, int delta) {
+        app.engine->AdjustSensorOffset(sensorIdx, delta);
+        app.config = app.engine->Config();
+        app.AutoSaveIni();
+        app.engine->StepCycle(CurrentTimestampString());
+        app.SyncAllViews();
+    };
+    cb.onResetPeaks = [&]() {
+        app.engine->ResetPeaks();
+        app.SyncAllViews();
+    };
+    cb.onSetAutoPowerSwitch = [&](bool enabled) {
+        app.config.autoPowerSwitch = enabled;
         app.engine->UpdateConfig(app.config);
+        if (enabled && app.engine->SetPowerSource(DetectAcPowerOnline(), app.model)) {
+            app.config = app.engine->Config();
+        }
+        app.AutoSaveIni();
+        app.engine->StepCycle(CurrentTimestampString());
+        app.SyncAllViews();
+    };
+    cb.onToggleMiniHud = [&]() {
+        if (app.config.uiStyle == tpfan::UiStyle::MiniHud) {
+            app.config.uiStyle = app.lastFullUiStyle_;
+        } else {
+            app.lastFullUiStyle_ = app.config.uiStyle;
+            app.config.uiStyle = tpfan::UiStyle::MiniHud;
+        }
+        app.engine->UpdateConfig(app.config);
+        app.AutoSaveIni();
+        app.windowVisible = true;
+        app.ApplyVisibility();
+        app.SyncAllViews();
+    };
+    cb.onToggleDryRunSandbox = [&](bool enabled) {
+        if (enabled) {
+            if (!app.sandboxTransport) {
+                app.sandboxTransport = std::make_shared<tpfan::VirtualEcTransport>(app.model);
+                app.sandboxTransport->Initialize();
+            } else {
+                app.sandboxTransport->SetModelProfile(app.model);
+            }
+            if (app.realTransport && app.realTransport != app.sandboxTransport) {
+                app.realTransport->WriteFanLevel(0, 0x80);
+                if (app.model.fanCount >= 2) {
+                    app.realTransport->WriteFanLevel(1, 0x80);
+                }
+            }
+            app.transport = app.sandboxTransport;
+            app.engine->SetTransport(app.transport, true);
+            app.engine->SetSandboxWorkloadState(
+                app.sandboxTransport->CpuLoadPct(),
+                app.sandboxTransport->GpuLoadPct(),
+                app.sandboxTransport->AmbientC());
+        } else {
+            if (app.realTransport) {
+                app.transport = app.realTransport;
+            }
+            const bool isVirtualPrimary =
+                app.transport && (app.transport->Tier() == tpfan::TransportTier::VirtualDryRun);
+            app.engine->SetTransport(app.transport, false);
+            if (!isVirtualPrimary) {
+                app.engine->SetMode(app.engine->Snapshot().currentMode);
+            }
+        }
+        app.engine->StepCycle(CurrentTimestampString());
+        app.SyncAllViews();
+    };
+    cb.onSetSandboxWorkload = [&](int cpuPct, int gpuPct, int ambientC) {
+        if (!app.sandboxTransport) {
+            if (auto virtPtr = std::dynamic_pointer_cast<tpfan::VirtualEcTransport>(app.transport)) {
+                app.sandboxTransport = virtPtr;
+            }
+        }
+        if (app.sandboxTransport) {
+            app.sandboxTransport->SetWorkload(cpuPct, gpuPct, ambientC);
+            app.engine->SetSandboxWorkloadState(
+                app.sandboxTransport->CpuLoadPct(),
+                app.sandboxTransport->GpuLoadPct(),
+                app.sandboxTransport->AmbientC());
+            app.engine->StepCycle(CurrentTimestampString());
+            app.SyncAllViews();
+        }
+    };
+    cb.onInjectEcReadError = [&]() {
+        if (!app.engine->Snapshot().sandboxActive &&
+            app.transport && app.transport->Tier() != tpfan::TransportTier::VirtualDryRun) {
+            cb.onToggleDryRunSandbox(true);
+        }
+        if (!app.sandboxTransport) {
+            if (auto virtPtr = std::dynamic_pointer_cast<tpfan::VirtualEcTransport>(app.transport)) {
+                app.sandboxTransport = virtPtr;
+            }
+        }
+        if (app.sandboxTransport && app.transport == app.sandboxTransport) {
+            app.sandboxTransport->InjectReadError(true);
+            app.engine->StepCycle(CurrentTimestampString());
+            app.SyncAllViews();
+        }
+    };
+    cb.onToggleSimFanStall = [&]() {
+        if (!app.engine->Snapshot().sandboxActive &&
+            app.transport && app.transport->Tier() != tpfan::TransportTier::VirtualDryRun) {
+            cb.onToggleDryRunSandbox(true);
+        }
+        if (!app.sandboxTransport) {
+            if (auto virtPtr = std::dynamic_pointer_cast<tpfan::VirtualEcTransport>(app.transport)) {
+                app.sandboxTransport = virtPtr;
+            }
+        }
+        if (app.sandboxTransport && app.transport == app.sandboxTransport) {
+            const bool nextStall = !app.sandboxTransport->FanFaultInjected();
+            app.sandboxTransport->InjectFanFault(nextStall);
+            if (nextStall && app.engine->Snapshot().fan1Ctrl == 0) {
+                app.engine->SetFanManualLevel(0, 4);
+                app.engine->SetMode(tpfan::FanMode::Manual);
+            }
+            app.engine->StepCycle(CurrentTimestampString());
+            if (nextStall) {
+                app.engine->StepCycle(CurrentTimestampString());
+            }
+            app.SyncAllViews();
+        }
+    };
+    cb.onSetFahrenheit = [&](bool fahrenheit) {
+        tpfan::IniConfig::ConvertTemperatureUnit(app.config, fahrenheit);
+        app.engine->UpdateConfig(app.config);
+        app.AutoSaveIni();
         app.engine->StepCycle(CurrentTimestampString());
         app.SyncAllViews();
     };
     cb.onSetLog2File = [&](bool enabled) {
         app.config.log2File = enabled;
         app.engine->UpdateConfig(app.config);
+        app.AutoSaveIni();
         app.SyncAllViews();
     };
     cb.onSetLog2Csv = [&](bool enabled) {
         app.config.log2Csv = enabled;
         app.engine->UpdateConfig(app.config);
+        app.AutoSaveIni();
         app.SyncAllViews();
     };
     cb.onToggleUiStyle = [&]() {
-        app.config.uiStyle = (app.config.uiStyle == tpfan::UiStyle::ModernDark)
-            ? tpfan::UiStyle::ClassicDialog
-            : tpfan::UiStyle::ModernDark;
+        if (app.config.uiStyle == tpfan::UiStyle::MiniHud) {
+            app.config.uiStyle = app.lastFullUiStyle_;
+        } else {
+            app.config.uiStyle = (app.config.uiStyle == tpfan::UiStyle::ModernDark)
+                ? tpfan::UiStyle::ClassicDialog
+                : tpfan::UiStyle::ModernDark;
+            app.lastFullUiStyle_ = app.config.uiStyle;
+        }
+        app.engine->UpdateConfig(app.config);
+        app.AutoSaveIni();
         app.ApplyVisibility();
         app.SyncAllViews();
     };
@@ -728,7 +993,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR cmdLine, int) {
         if (const auto* m = tpfan::ModelDatabase::FindById(modelId)) {
             app.model = *m;
             tpfan::ModelDatabase::ApplyModelPreset(app.config, app.model, prof);
+            if (app.sandboxTransport) {
+                app.sandboxTransport->SetModelProfile(app.model);
+            }
+            app.engine->SetFanCount(app.model.fanCount);
             app.engine->UpdateConfig(app.config);
+            app.AutoSaveIni();
             app.engine->StepCycle(CurrentTimestampString());
             app.SyncAllViews();
         }
@@ -736,6 +1006,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR cmdLine, int) {
     cb.onToggleDualFanIndependent = [&](bool ind) {
         app.config.dualFanIndependent = ind && app.model.independentDualFanControl;
         app.engine->UpdateConfig(app.config);
+        app.AutoSaveIni();
         app.SyncAllViews();
     };
     cb.onEditCurvePoint = [&](int fanIndex, int ptIdx, tpfan::SmartLevelPoint updated) {
@@ -745,6 +1016,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR cmdLine, int) {
         if (ptIdx >= 0 && ptIdx < static_cast<int>(curve.size())) {
             curve[static_cast<size_t>(ptIdx)] = updated;
             app.engine->UpdateConfig(app.config);
+            app.AutoSaveIni();
             app.SyncAllViews();
         }
     };
@@ -756,6 +1028,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR cmdLine, int) {
         int nextLvl = curve.empty() ? 1 : std::min(7, curve.back().fanLevel + 1);
         curve.push_back({nextTemp, nextLvl, 0, 2});
         app.engine->UpdateConfig(app.config);
+        app.AutoSaveIni();
         app.SyncAllViews();
     };
     cb.onRemoveCurvePoint = [&](int fanIndex, int ptIdx) {
@@ -765,6 +1038,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR cmdLine, int) {
         if (curve.size() > 2 && ptIdx >= 0 && ptIdx < static_cast<int>(curve.size())) {
             curve.erase(curve.begin() + ptIdx);
             app.engine->UpdateConfig(app.config);
+            app.AutoSaveIni();
             app.SyncAllViews();
         }
     };
@@ -778,6 +1052,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR cmdLine, int) {
 
     app.modernWnd.Create(hInstance, cb, app.config.stayOnTop);
     app.classicWnd.Create(hInstance, cb, app.config.stayOnTop, app.config.slimDialog);
+    app.miniHudWnd.Create(hInstance, cb);
     app.tray.Attach(app.msgHostHwnd, hInstance);
 
     app.engine->StepCycle(CurrentTimestampString());

@@ -44,15 +44,8 @@ bool ClassicDialogWindow::Create(HINSTANCE hInstance, WindowCallbacks callbacks,
     wc.lpszClassName = L"TPFanCtrl3ClassicWnd";
     RegisterClassExW(&wc);
 
-    uiFont_ = CreateFontW(-12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                          DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                          CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-    monoFont_ = CreateFontW(-12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                            CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
-
-    const int width = slim_ ? 260 : 880;
-    const int height = slim_ ? 460 : 320;
+    const int baseW = slim_ ? 260 : 880;
+    const int baseH = slim_ ? 460 : 320;
     const DWORD exStyle = stayOnTop ? WS_EX_TOPMOST : 0;
 
     hwnd_ = CreateWindowExW(
@@ -60,18 +53,36 @@ bool ClassicDialogWindow::Create(HINSTANCE hInstance, WindowCallbacks callbacks,
         wc.lpszClassName,
         L"TPFanControl V3.0.0 Classic",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-        CW_USEDEFAULT, CW_USEDEFAULT, width, height,
+        CW_USEDEFAULT, CW_USEDEFAULT, baseW, baseH,
         nullptr, nullptr, hInstance_, this);
 
     if (!hwnd_) return false;
+
+    const int dpi = static_cast<int>(std::max<UINT>(96, GetDpiForWindow(hwnd_)));
+    if (dpi != 96) {
+        SetWindowPos(hwnd_, nullptr, 0, 0, MulDiv(baseW, dpi, 96), MulDiv(baseH, dpi, 96),
+                     SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+
+    const int fontH = -MulDiv(12, dpi, 96);
+    uiFont_ = CreateFontW(fontH, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                          DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                          CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+    monoFont_ = CreateFontW(fontH, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                            CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
+
     BuildControls();
     return true;
 }
 
 void ClassicDialogWindow::BuildControls() {
+    const int dpi = static_cast<int>(std::max<UINT>(96, GetDpiForWindow(hwnd_)));
+    auto sc = [dpi](int v) { return MulDiv(v, dpi, 96); };
     auto addCtrl = [&](const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y, int w, int h, int id, bool mono = false) {
         HWND hCtrl = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style,
-                                     x, y, w, h, hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), hInstance_, nullptr);
+                                     sc(x), sc(y), sc(w), sc(h), hwnd_,
+                                     reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), hInstance_, nullptr);
         SendMessageW(hCtrl, WM_SETFONT, reinterpret_cast<WPARAM>(mono ? monoFont_ : uiFont_), TRUE);
         return hCtrl;
     };

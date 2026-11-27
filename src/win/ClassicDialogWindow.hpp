@@ -20,6 +20,14 @@ struct WindowCallbacks {
     std::function<void(bool linked)> onSetManualFansLinked;
     std::function<void(bool)> onSetShowAll;
     std::function<void(const std::string& sensorName)> onToggleIgnoreSensor;
+    std::function<void(int sensorIdx, int delta)> onAdjustSensorOffset;
+    std::function<void()> onResetPeaks;
+    std::function<void(bool enabled)> onSetAutoPowerSwitch;
+    std::function<void()> onToggleMiniHud;
+    std::function<void(bool enabled)> onToggleDryRunSandbox;
+    std::function<void(int cpuPct, int gpuPct, int ambientC)> onSetSandboxWorkload;
+    std::function<void()> onInjectEcReadError;
+    std::function<void()> onToggleSimFanStall;
     std::function<void(bool fahrenheit)> onSetFahrenheit;
     std::function<void(bool enabled)> onSetLog2File;
     std::function<void(bool enabled)> onSetLog2Csv;

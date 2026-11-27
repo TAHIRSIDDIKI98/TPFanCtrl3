@@ -3,6 +3,7 @@
 #include "Types.hpp"
 #include "../hal/IEcTransport.hpp"
 
+#include <array>
 #include <memory>
 #include <string>
 #include <vector>
@@ -23,6 +24,13 @@ public:
     void SetManualFansLinked(bool linked);
     void SetShowAll(bool showAll);
     std::string ToggleIgnoreSensor(const std::string& sensorName);
+    void AdjustSensorOffset(int sensorIndex, int delta);
+    void ResetPeaks();
+    void SetFanCount(int fanCount);
+    bool SetPowerSource(bool onAcPower, const ThinkPadModelProfile& model);
+    void SetTransport(std::shared_ptr<IEcTransport> transport, bool sandboxActive);
+    void SetSandboxWorkloadState(int cpuPct, int gpuPct, int ambientC);
+    void SetLastSavedIniTime(const std::string& ts);
     void OnLidStateChanged(bool closed);
     void ToggleBluetooth();
 
@@ -45,6 +53,7 @@ public:
 
 private:
     void AppendLog(const std::string& timestampStr, const std::string& text);
+    void AppendEmergencyLog(const std::string& timestampStr, const std::string& text);
     bool WriteFanCommand(const std::string& source, int fanIndex, int level, const std::string& timestampStr);
     static int ToInternalCelsius(int value, bool isFahrenheit);
     static int FromInternalCelsius(int celsius, bool isFahrenheit);
@@ -52,6 +61,11 @@ private:
     AppConfig config_;
     std::shared_ptr<IEcTransport> transport_;
     TelemetrySnapshot snapshot_;
+    std::array<int, 12> prevSensorTemps_{};
+    int fanCount_ = 2;
+    int fanStallCycles_ = 0;
+    bool wasEmergencyActive_ = false;
+    bool hasPowerState_ = false;
     bool finalSeen_ = false;
 };
 

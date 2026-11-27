@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 
 namespace tpfan {
 
@@ -491,6 +492,24 @@ void ModelDatabase::ApplyModelPreset(
 
     if (model.ecPortType == EcPortType::WmiAcpiOnly) {
         config.transportPreference = TransportTier::NativeWmiAcpi;
+    }
+
+    if (config.fahrenheit) {
+        auto toFahrCurve = [](std::vector<SmartLevelPoint>& curve) {
+            for (auto& pt : curve) {
+                pt.tempC = static_cast<int>(std::round(static_cast<double>(pt.tempC) * 9.0 / 5.0 + 32.0));
+                if (pt.hystUp > 0) {
+                    pt.hystUp = std::max(1, static_cast<int>(std::round(static_cast<double>(pt.hystUp) * 9.0 / 5.0)));
+                }
+                if (pt.hystDown > 0) {
+                    pt.hystDown = std::max(1, static_cast<int>(std::round(static_cast<double>(pt.hystDown) * 9.0 / 5.0)));
+                }
+            }
+        };
+        toFahrCurve(config.smartLevels1);
+        toFahrCurve(config.smartLevels2);
+        toFahrCurve(config.fan2SmartLevels1);
+        toFahrCurve(config.fan2SmartLevels2);
     }
 }
 

@@ -70,9 +70,9 @@ void FileLogger::AppendCsvRows(const std::vector<std::string>& rows, bool logToC
     if (!logToCsv || rows.empty()) return;
     std::lock_guard<std::mutex> lock(mtx_);
     const std::string path = CsvFilePath();
+    RotateIfOversized(path);
     std::error_code ec;
     const bool needsHeader = !fs::exists(path, ec) || fs::file_size(path, ec) == 0;
-    RotateIfOversized(path);
     std::ofstream ofs(path, std::ios::binary | std::ios::app);
     if (!ofs) return;
     if (needsHeader) {
