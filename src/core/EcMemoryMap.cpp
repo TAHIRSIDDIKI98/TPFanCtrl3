@@ -1,0 +1,104 @@
+#include "EcMemoryMap.hpp"
+
+#include <algorithm>
+
+namespace tpfan {
+
+EcMemoryMap GetMemoryMapForProfile(const ThinkPadModelProfile& profile) {
+    EcMemoryMap map;
+    map.portType = profile.ecPortType;
+
+    if (profile.ecPortType == EcPortType::Type2_66) {
+        map.cmdPort = 0x66;
+        map.dataPort = 0x62;
+        map.fallbackCmdPort = 0x1604;
+        map.fallbackDataPort = 0x1600;
+        map.mapLabel = "ThinkPad EC Type2 (0x66/0x62)";
+    } else if (profile.ecPortType == EcPortType::WmiAcpiOnly) {
+        map.cmdPort = 0;
+        map.dataPort = 0;
+        map.fallbackCmdPort = 0;
+        map.fallbackDataPort = 0;
+        map.mapLabel = "Native WMI/ACPI Thermal Zones (ARM64/Locked)";
+    } else {
+        map.cmdPort = 0x1604;
+        map.dataPort = 0x1600;
+        map.fallbackCmdPort = 0x66;
+        map.fallbackDataPort = 0x62;
+        map.mapLabel = "ThinkPad EC Type1 (0x1604/0x1600)";
+    }
+
+    // Standard ThinkPad EC register map (2020-2026 X1, T, P, Z, L, E)
+    map.fanSwitchReg = 0x31;      // Fan index selector (0x00=Fan1 CPU, 0x01=Fan2 GPU/AUX)
+    map.fanCtrlReg = 0x2F;        // Fan duty control byte
+    map.fanSpeedLowReg = 0x84;    // Tachometer LSB
+    map.fanSpeedHighReg = 0x85;   // Tachometer MSB
+    map.tempBank0Start = 0x78;    // Sensors 1..8 (0x78..0x7F)
+    map.tempBank0Count = 8;
+    map.tempBank1Start = 0xC0;    // Sensors 9..12 (0xC0..0xC3)
+    map.tempBank1Count = 4;
+    map.btEdrOffset = 58;
+    map.btLegacyOffset = 59;
+    map.rpmGlitchThreshold = 0x1FFF;
+    map.supportsDualFanSwitch = (profile.fanCount >= 2);
+
+    switch (profile.series) {
+        case ThinkPadSeries::X1:
+            map.mapLabel += " · X1 Ultra-Thin Dual/Unified";
+            break;
+        case ThinkPadSeries::P:
+            map.mapLabel += profile.independentDualFanControl
+                ? " · P-Series Dual-Fan Workstation (0x31 Split)"
+                : " · P-Series Workstation";
+            break;
+        case ThinkPadSeries::T:
+            map.mapLabel += " · T-Series Enterprise";
+            break;
+        case ThinkPadSeries::Z:
+            map.mapLabel += " · Z-Series Ryzen/Dual-Fan";
+            break;
+        case ThinkPadSeries::L:
+            map.mapLabel += " · L-Series Enterprise";
+            break;
+        case ThinkPadSeries::E:
+            map.mapLabel += " · E-Series SMB";
+            break;
+    }
+
+    return map;
+}
+
+int DecodeTachometerRpm(uint8_t lowByte, uint8_t highByte, int lastValidRpm, int glitchThreshold) {
+    const int rpm = (static_cast<int>(highByte) << 8) | static_cast<int>(lowByte);
+    if (rpm > glitchThreshold) {
+        return std::max(0, lastValidRpm);
+    }
+    return rpm;
+}
+
+int SnapToDiscreteFanStop(int rawLevel) {
+    if (rawLevel >= 96) return 128;
+    if (rawLevel >= 32) return 64;
+    return std::clamp(rawLevel, 0, 7);
+}
+
+int StepDiscreteFanStop(int currentLevel, int delta) {
+    const int snapped = SnapToDiscreteFanStop(currentLevel);
+    size_t idx = 0;
+    for (size_t i = 0; i < kDiscreteFanStops.size(); ++i) {
+        if (kDiscreteFanStops[i] == snapped) {
+            idx = i;
+            break;
+        }
+    }
+    const int nextIdx = std::clamp(static_cast<int>(idx) + delta, 0, static_cast<int>(kDiscreteFanStops.size()) - 1);
+    return kDiscreteFanStops[static_cast<size_t>(nextIdx)];
+}
+
+std::string FormatFanStopLabel(int level) {
+    if (level == 128) return "BIOS";
+    if (level == 64) return "MAX64";
+    return "L" + std::to_string(std::clamp(level, 0, 7));
+}
+
+} // namespace tpfan

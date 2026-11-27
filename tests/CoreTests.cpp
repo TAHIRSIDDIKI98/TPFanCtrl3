@@ -1,0 +1,285 @@
+#include "../src/core/EcMemoryMap.hpp"
+#include "../src/core/FileLogger.hpp"
+#include "../src/core/IniConfig.hpp"
+#include "../src/core/ModelDatabase.hpp"
+#include "../src/core/SmartCurveEngine.hpp"
+#include "../src/hal/VirtualEcTransport.hpp"
+
+#include <cassert>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <memory>
+#include <sstream>
+
+using namespace tpfan;
+
+namespace {
+
+void TestModelDatabaseCoverage() {
+    const auto& all = ModelDatabase::AllModels();
+    assert(!all.empty());
+
+    bool hasX1 = false, hasT = false, hasP = false, hasZ = false, hasL = false, hasE = false;
+    bool hasIntelUltra = false, hasAmd = false, hasSnapdragon = false;
+
+    for (const auto& m : all) {
+        assert(m.yearStart >= 2020 && m.yearEnd <= 2026);
+        assert(!m.whisperCurve.empty() && !m.balancedCurve.empty() && !m.perfCurve.empty());
+        if (m.series == ThinkPadSeries::X1) hasX1 = true;
+        if (m.series == ThinkPadSeries::T) hasT = true;
+        if (m.series == ThinkPadSeries::P) hasP = true;
+        if (m.series == ThinkPadSeries::Z) hasZ = true;
+        if (m.series == ThinkPadSeries::L) hasL = true;
+        if (m.series == ThinkPadSeries::E) hasE = true;
+
+        if (m.cpuArch == CpuArchitecture::IntelCoreUltra) hasIntelUltra = true;
+        if (m.cpuArch == CpuArchitecture::AmdRyzen || m.cpuArch == CpuArchitecture::AmdRyzenAI) hasAmd = true;
+        if (m.cpuArch == CpuArchitecture::SnapdragonX) hasSnapdragon = true;
+    }
+
+    assert(hasX1 && hasT && hasP && hasZ && hasL && hasE);
+    assert(hasIntelUltra && hasAmd && hasSnapdragon);
+
+    // SMBIOS auto-detection tests
+    const auto& p1 = ModelDatabase::DetectFromSmbios("ThinkPad P1 Gen 7", "21KV", CpuArchitecture::IntelCoreUltra);
+    assert(p1.id == "p1-gen7-9-ultra");
+    assert(p1.fanCount == 2 && p1.independentDualFanControl);
+
+    const auto& snap = ModelDatabase::DetectFromSmbios("ThinkPad T14s Gen 6", "21N1", CpuArchitecture::SnapdragonX);
+    assert(snap.id == "t14s-gen6-snapdragon");
+    assert(snap.ecPortType == EcPortType::WmiAcpiOnly);
+
+    const auto& z16 = ModelDatabase::DetectFromSmbios("ThinkPad Z16 Gen 2", "21JX", CpuArchitecture::AmdRyzen);
+    assert(z16.id == "z16-gen1-2-amd");
+}
+
+void TestEcMemoryMapsAndDiscreteStops() {
+    const auto* x1 = ModelDatabase::FindById("x1c-gen12-14-ultra");
+    const auto* t14 = ModelDatabase::FindById("t14-t14s-gen5-7-ultra");
+    const auto* p16 = ModelDatabase::FindById("p16-gen1-3-workstation");
+    const auto* arm = ModelDatabase::FindById("t14s-gen6-snapdragon");
+    assert(x1 && t14 && p16 && arm);
+
+    const auto mapX1 = GetMemoryMapForProfile(*x1);
+    assert(mapX1.cmdPort == 0x1604 && mapX1.dataPort == 0x1600);
+    assert(mapX1.fanSwitchReg == 0x31 && mapX1.fanCtrlReg == 0x2F);
+    assert(mapX1.tempBank0Start == 0x78 && mapX1.tempBank1Start == 0xC0);
+
+    const auto mapT14 = GetMemoryMapForProfile(*t14);
+    assert(!mapT14.supportsDualFanSwitch);
+
+    const auto mapP16 = GetMemoryMapForProfile(*p16);
+    assert(mapP16.supportsDualFanSwitch);
+    assert(mapP16.fanSpeedLowReg == 0x84 && mapP16.fanSpeedHighReg == 0x85);
+
+    const auto mapArm = GetMemoryMapForProfile(*arm);
+    assert(mapArm.cmdPort == 0 && mapArm.portType == EcPortType::WmiAcpiOnly);
+
+    // Tachometer glitch clamping (> 0x1FFF returns last valid RPM)
+    assert(DecodeTachometerRpm(0xE8, 0x03, 0) == 1000);
+    assert(DecodeTachometerRpm(0xFF, 0x7F, 3450) == 3450);
+
+    // Discrete EC stop snap & step progression
+    assert(SnapToDiscreteFanStop(5) == 5);
+    assert(SnapToDiscreteFanStop(55) == 64);
+    assert(SnapToDiscreteFanStop(128) == 128);
+    assert(StepDiscreteFanStop(7, +1) == 64);
+    assert(StepDiscreteFanStop(64, +1) == 128);
+    assert(StepDiscreteFanStop(128, -1) == 64);
+    assert(FormatFanStopLabel(64) == "MAX64");
+    assert(FormatFanStopLabel(128) == "BIOS");
+}
+
+void TestIniRoundTripAndValidation() {
+    AppConfig cfg = IniConfig::CreateDefault();
+    assert(cfg.transportPreference == TransportTier::Auto);
+    const auto* p1 = ModelDatabase::FindById("p1-gen7-9-ultra");
+    assert(p1 != nullptr);
+    ModelDatabase::ApplyModelPreset(cfg, *p1, ThermalProfileKind::Balanced);
+    cfg.manFanSpeed = 4;
+    cfg.manFanSpeed2 = 6;
+    cfg.manualFansLinked = false;
+
+    const auto report = IniConfig::Validate(cfg, p1);
+    assert(report.valid);
+    assert(report.errorCount == 0);
+
+    const std::string ini = IniConfig::Serialize(cfg, p1);
+    const AppConfig parsed = IniConfig::Parse(ini);
+    assert(parsed.modelProfileId == cfg.modelProfileId);
+    assert(parsed.dualFanIndependent == cfg.dualFanIndependent);
+    assert(parsed.transportPreference == TransportTier::Auto);
+    assert(parsed.manFanSpeed == 4);
+    assert(parsed.manFanSpeed2 == 6);
+    assert(parsed.manualFansLinked == false);
+    assert(parsed.smartLevels1.size() == cfg.smartLevels1.size());
+    assert(parsed.fan2SmartLevels1.size() == cfg.fan2SmartLevels1.size());
+
+    const AppConfig explicitDirect = IniConfig::Parse("TransportMode=DirectEc\n");
+    assert(explicitDirect.transportPreference == TransportTier::DirectEc);
+    const AppConfig explicitWmi = IniConfig::Parse("TransportMode=NativeWmiAcpi\n");
+    assert(explicitWmi.transportPreference == TransportTier::NativeWmiAcpi);
+
+    // Trigger validation errors & warnings
+    AppConfig bad = cfg;
+    bad.smartLevels1 = {{70, 3, 0, 0}, {60, 1, 0, 0}}; // non-monotonic
+    bad.lev64Norm = false;
+    bad.smartLevels1.push_back({85, 64, 0, 0});
+    bad.ignoreSensors = "cpu,no5";
+    const auto badReport = IniConfig::Validate(bad, p1);
+    assert(!badReport.valid);
+    assert(badReport.errorCount >= 1);
+    assert(badReport.warningCount >= 2);
+}
+
+void TestHysteresisAndDualFanControl() {
+    const std::vector<SmartLevelPoint> curve = {
+        {50, 0, 0, 0},
+        {60, 1, 2, 3},
+        {75, 5, 0, 3},
+        {85, 64, 0, 3},
+        {92, 128, 0, 0}
+    };
+
+    int lastIdx = -1;
+    int cmd = SmartCurveEngine::EvaluateCurveStep(61, 0, lastIdx, curve, true, false);
+    assert(cmd == 1);
+    assert(lastIdx == 1);
+
+    cmd = SmartCurveEngine::EvaluateCurveStep(58, 1, lastIdx, curve, true, false);
+    assert(cmd == -1);
+
+    cmd = SmartCurveEngine::EvaluateCurveStep(50, 1, lastIdx, curve, true, false);
+    assert(cmd == 0);
+    assert(lastIdx == 0);
+
+    cmd = SmartCurveEngine::EvaluateCurveStep(61, 0, lastIdx, curve, true, false);
+    assert(cmd == -1);
+
+    cmd = SmartCurveEngine::EvaluateCurveStep(62, 0, lastIdx, curve, true, false);
+    assert(cmd == 1);
+
+    cmd = SmartCurveEngine::EvaluateCurveStep(86, 5, lastIdx, curve, true, false);
+    assert(cmd == 64);
+
+    cmd = SmartCurveEngine::EvaluateCurveStep(93, 64, lastIdx, curve, true, false);
+    assert(cmd == 128);
+}
+
+void TestIndependentDualFanSlidersAndHistory() {
+    const auto& p1 = ModelDatabase::DefaultModel();
+    AppConfig cfg = IniConfig::CreateDefault();
+    ModelDatabase::ApplyModelPreset(cfg, p1, ThermalProfileKind::Balanced);
+
+    auto virt = std::make_shared<VirtualEcTransport>(p1);
+    virt->Initialize();
+    SmartCurveEngine engine(cfg, virt);
+
+    engine.SetManualFansLinked(false);
+    engine.SetMode(FanMode::Manual);
+    engine.SetFanManualLevel(0, 2);
+    engine.SetFanManualLevel(1, 6);
+    engine.StepCycle("11/27/2026 03:50:00");
+    assert(engine.Snapshot().fan1Ctrl == 2);
+    assert(engine.Snapshot().fan2Ctrl == 6);
+
+    engine.StepCycle("11/27/2026 03:50:02");
+    assert(engine.Snapshot().fan2Rpm > engine.Snapshot().fan1Rpm);
+
+    // Linking fans synchronizes Fan 2 to Fan 1
+    engine.SetManualFansLinked(true);
+    engine.SetFanManualLevel(0, 4);
+    engine.StepCycle("11/27/2026 03:50:05");
+    assert(engine.Snapshot().manualSpeedFan1 == 4);
+    assert(engine.Snapshot().manualSpeedFan2 == 4);
+
+    // ToggleIgnoreSensor adds and removes cleanly
+    const std::string added = engine.ToggleIgnoreSensor("gpu");
+    assert(added.find("gpu") != std::string::npos);
+    const std::string removed = engine.ToggleIgnoreSensor("gpu");
+    assert(removed.find("gpu") == std::string::npos);
+
+    // Rolling 60-sample sparkline ring buffer cap
+    for (int i = 0; i < 70; ++i) {
+        engine.StepCycle("11/27/2026 03:51:00");
+    }
+    assert(engine.Snapshot().tempHistory.size() == 60);
+    assert(engine.Snapshot().fan1RpmHistory.size() == 60);
+}
+
+void TestFileLoggerPersistenceAndRotation() {
+    namespace fs = std::filesystem;
+    const fs::path tmpDir = fs::temp_directory_path() / "tpfanctrl3_logger_test";
+    std::error_code ec;
+    fs::remove_all(tmpDir, ec);
+    fs::create_directories(tmpDir, ec);
+
+    FileLogger logger(tmpDir.string(), 160);
+    logger.SetDebugMode(true);
+    logger.AppendLogLines({"[11/27/2026 03:55:00] Boot OK"}, true);
+    logger.AppendDebugLine("11/27/2026 03:55:00", "PawnIO probe completed");
+    logger.AppendCsvRows({"11/27/2026 03:55:00;45;0;0;38;0;0;30;0;32;33;35;0;2200/2400;2/2;45;"}, true, false);
+
+    assert(fs::exists(logger.LogFilePath()));
+    assert(fs::exists(logger.CsvFilePath()));
+
+    // Trigger rotation at 160 bytes
+    for (int i = 0; i < 6; ++i) {
+        logger.AppendLogLines({"[11/27/2026 03:55:05] Long diagnostic telemetry line for rotation test"}, true);
+    }
+    assert(fs::exists(logger.LogFilePath() + ".bak"));
+
+    fs::remove_all(tmpDir, ec);
+}
+
+void TestEngineCycleSafetyAndLidSwitch() {
+    const auto& p1 = ModelDatabase::DefaultModel();
+    AppConfig cfg = IniConfig::CreateDefault();
+    ModelDatabase::ApplyModelPreset(cfg, p1, ThermalProfileKind::Performance);
+    cfg.manModeExit = 75;
+    cfg.maxReadErrors = 2;
+
+    auto virt = std::make_shared<VirtualEcTransport>(p1);
+    virt->Initialize();
+    SmartCurveEngine engine(cfg, virt);
+
+    virt->SetWorkload(95, 10, 26);
+    for (int i = 0; i < 6; ++i) {
+        engine.StepCycle("11/27/2026 03:20:00");
+    }
+    const auto& snap = engine.Snapshot();
+    assert(snap.maxTempC > 45);
+    assert(snap.fan1Rpm > 0);
+
+    // Lid close forces BIOS mode (0x80), Lid open restores Smart Mode
+    engine.OnLidStateChanged(true);
+    assert(engine.Snapshot().currentMode == FanMode::Bios);
+    assert(engine.Snapshot().fan1Ctrl == 0x80);
+    engine.OnLidStateChanged(false);
+    assert(engine.Snapshot().currentMode == FanMode::Smart);
+
+    // Inject consecutive EC read errors -> fail-safe reverts to BIOS 0x80
+    engine.SetMode(FanMode::Manual);
+    engine.SetManualLevel(3);
+    engine.StepCycle("11/27/2026 03:20:05");
+    virt->InjectReadError(true);
+    engine.StepCycle("11/27/2026 03:20:10");
+    virt->InjectReadError(true);
+    engine.StepCycle("11/27/2026 03:20:15");
+    assert(engine.Snapshot().currentMode == FanMode::Bios);
+}
+
+} // namespace
+
+int main() {
+    TestModelDatabaseCoverage();
+    TestEcMemoryMapsAndDiscreteStops();
+    TestIniRoundTripAndValidation();
+    TestHysteresisAndDualFanControl();
+    TestIndependentDualFanSlidersAndHistory();
+    TestFileLoggerPersistenceAndRotation();
+    TestEngineCycleSafetyAndLidSwitch();
+    std::cout << "All TPFanCtrl3 C++20 core unit tests passed.\n";
+    return 0;
+}

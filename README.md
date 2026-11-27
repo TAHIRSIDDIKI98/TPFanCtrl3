@@ -1,166 +1,108 @@
-# TPFanCtrl2 <img src="https://raw.githubusercontent.com/Shuzhengz/TPFanCtrl2/main/fancontrol/res/app.ico" alt = "App Icon" width = "30"/>
+<div align="center">
 
-ThinkPad Fan Control 2, a fan control utility for ThinkPad users running Windows 10/11
+# TPFanCtrl3 — ThinkPad Fan Control for 2020–2026 Laptops
 
-## About
+**Zero-Dependency Native Windows 10/11 Fan Control, Dual-Fan Curve Editor & Thermal HUD for Modern Lenovo ThinkPads**
 
-This is a fork of the [original TPFC](https://github.com/ThinkPad-Forum/TPFanControl/tree/master/fancontrol), and is based on 
-[byrnes' dual fan mod](https://github.com/byrnes/TPFanControl).
-It's updated it to work with two fan devices. The default fan profile prioritizes fan noise, with fans only turning on at 60C. This can be changed by editing 
-`tpfancontrol.ini`.
+[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20(x64%20%26%20ARM64)-00F0FF?style=for-the-badge&logo=windows&logoColor=black)](#supported-20202026-thinkpad-matrix)
+[![C++20](https://img.shields.io/badge/Engine-Native%20C%2B%2B20%20%2B%20Direct2D-FF2A3C?style=for-the-badge&logo=cplusplus&logoColor=white)](#building-from-source)
+[![Security](https://img.shields.io/badge/HVCI%20%2F%20Core%20Isolation-PawnIO%20%26%20WMI%20Safe-00FF9F?style=for-the-badge)](#tiered-hvci-safe-hardware-architecture)
+[![Dependencies](https://img.shields.io/badge/External%20Deps-Zero%20(Single%20.EXE)-FCEE0A?style=for-the-badge)](#why-tpfanctrl3)
+[![License](https://img.shields.io/badge/License-Unlicense-1F2B3D?style=for-the-badge)](LICENSE)
 
-Visual Studio 2022 Community was used to build and debug.
+*Built for **ThinkPad X1 Carbon, X1 Extreme, X1 2-in-1, T14 / T14s, T16, P1, P16, P14s, Z13, Z16, L14–L16, and E14–E16** across **Intel Core / Core Ultra**, **AMD Ryzen / Ryzen AI**, and **Qualcomm Snapdragon X (ARM64)**.*
 
-<p align="center">
-  <img src="https://raw.githubusercontent.com/Shuzhengz/TPFanCtrl2/master/fancontrol/res/TPFC2.png" alt="Example Photo" width="750"/>
-</p>
+</div>
 
-**Important: This software is released as a public domain software, there is no warranty or promise of bug fixes. The binaries and its source code are provided "as is", 
-and should be used at your own risk. For more information, please refer to <http://unlicense.org/>.**
+---
 
-Please note that I'm very busy with other work for the time being so it'll take a while for me to get to new issues, however please feel free to create pull requests,
-I will review those as soon as possible.
+## Why TPFanCtrl3?
 
-Also check out scorpion421's plugin [here](https://github.com/scorpion421/TPFanCtrl2---Fan-Control-Plugin)
+Classic `TPFanControl` / `TPFanCtrl2` utilities stopped short of modern 2020–2026 ThinkPad hardware, Windows 11 Memory Integrity (HVCI), Snapdragon X ARM64 laptops, and split CPU/GPU workstation cooling. **TPFanCtrl3** is a ground-up native **C++20 + Direct2D** upgrade delivered as a **single self-contained executable (`TPFanCtrl3.exe`)** with zero external DLL requirements:
 
-## Requirements
+- **Full 2020–2026 ThinkPad Fleet Support**: Embedded SMBIOS auto-detection and tailored Whisper / Balanced / Performance acoustic profiles (`dBA`-calibrated) across `X1`, `T`, `P`, `Z`, `L`, and `E` series ThinkPads.
+- **Cyberpunk Tactical HUD + Classic Dialog Toggle**: High-contrast, GPU-accelerated Direct2D dark instrument console (`#07080D` obsidian canvas, `#00F0FF` & `#FCEE0A` dual radial arc tachometers, `#FF2A3C` TrackPoint crimson controls) with a **1-click live switch** back to the classic compact Win32 TPFanControl dialog (`Standard` & `SlimDialog`).
+- **Independent Fan 1 & Fan 2 Control**: Tactile Direct2D drag sliders with discrete EC snap stops (`0–7`, `MAX 64`, `BIOS 128`), a `Fans: Linked / Split` toggle, and draggable step-curve breakpoint nodes (`tempC`, `fanLevel`, `hystUp`, `hystDown`) for dual-fan workstations like the P1, P16, X1 Extreme, and Z16.
+- **HVCI / Core Isolation Ready (`PawnIO` -> `TVicPort` -> `WMI/ACPI`)**: Dynamically probes signed **PawnIO** (`PawnIOLib.dll` + `LpcThinkpadEC.bin` / `LpcACPIEC.bin`) first, falls back to `TVicPort.dll`, then built-in Windows WMI/ACPI thermal zones, and finally a Virtual Thermal Simulator—without forcing you to disable Windows 11 security or install external runtimes.
+- **Headless Windows Service (`-s`) & Safe BIOS Recovery**: Installable Session-0 background service (`-i` / `-u`) that logs telemetry to disk (`TPFanControl.log` & `TPFanControl_csv.txt`) and restores ThinkPad EC BIOS fan control (`0x80`) automatically on lid close, sleep, service stop, or read-error fail-safe.
 
-To avoid errors, either install [tvicport](https://www.entechtaiwan.com/dev/port/index.shtm) manually or install the original version of TPFanControl found 
-[here](https://sourceforge.net/projects/tp4xfancontrol/) (source code [here](https://github.com/ThinkPad-Forum/TPFanControl)), 
-and run the dual-fan version instead of the original version.
+---
 
-Administration permission is required for the program to be able to control system fan speed.
+## Supported 2020–2026 ThinkPad Matrix
 
-Windows 10 or 11 is required to run the program. Windows XP, Vista, 7, and 8 may work, but are untested and should not be expected to.
+| Series | Models & Generations (2020–2026) | Silicon Platforms | Cooling & EC Topology |
+| :--- | :--- | :--- | :--- |
+| **X1** | X1 Carbon Gen 8–14 Aura · X1 Yoga / 2-in-1 Gen 5–11 · X1 Extreme Gen 3–5 | Intel Core (10th–13th Gen) & Core Ultra (Series 1/2/3) | Dual mini-fan unified (`0x1604/0x1600`) & Independent `0x31` split on X1 Extreme |
+| **T** | T14 / T14s Gen 1–7 · T15 / T16 Gen 1–5 · **T14s Gen 6 ARM64** | Intel Core / Core Ultra, AMD Ryzen / Ryzen AI PRO, **Snapdragon X Elite** | Single blower (`Type1_1604`) + Native WMI/ACPI on Snapdragon X ARM64 |
+| **P** | P1 Gen 3–9 · P15 / P17 · P16 Gen 1–3 · P14s / P15s / P16s Gen 1–6 | Intel Core / Core Ultra H/HX & AMD Ryzen PRO | **Independent Dual-Fan (`0x31` CPU + dGPU)** & Vapor Chamber curves |
+| **Z** | Z13 Gen 1–2 · Z16 Gen 1–2 | AMD Ryzen PRO & Ryzen H + Radeon RX | Dual-fan (`Z16` independent `0x31` selector + `+2°C` boost hysteresis) |
+| **L** | L13 / L14 / L15 / L16 Gen 1–7 | Intel Core / Core Ultra & AMD Ryzen | Single enterprise blower (`Type1_1604`) |
+| **E** | E14 / E15 / E16 Gen 1–8 | Intel Core / Core Ultra & AMD Ryzen / Ryzen AI | Single fan (`Type1_1604` + WMI/ACPI fallback) |
 
+---
 
-## Configuring
+## Tiered HVCI-Safe Hardware Architecture
 
-You can configure the behaviour of the program by editing the values inside the `TPFanControl.ini` file that comes with the program,
+```text
+  TPFanCtrl3.exe (Single Self-Contained Binary · /MT Static CRT · x64 & ARM64)
+  ├── Tier 2a: PawnIO Runtime Bind     ──▶ PawnIOLib.dll + LpcThinkpadEC / LpcACPIEC (HVCI Safe)
+  ├── Tier 2b: TVicPort Runtime Bind   ──▶ TVicPort.dll (Legacy x64, 0x1604/0x1600 & 0x66/0x62)
+  ├── Tier 1 : Native Windows WMI/ACPI ──▶ MSAcpi_ThermalZoneTemperature + PowrProf (Zero-Driver)
+  └── Tier 3 : Virtual EC Simulator    ──▶ Safe dry-run physics model for curve & INI tuning
+```
 
-The `TPFanControl.ini` file should always be in the same directory as the `fancontrol.exe` executable file.
+### ThinkPad 2020–2026 EC Register Map Reference
 
-Example of configurable parameters:
+- **Port Pairs**: Primary Type 1 (`0x1604` ctrl / `0x1600` data) with automatic Type 2 (`0x66` ctrl / `0x62` data) handshake failover on timeout.
+- **Fan Control & Tachometer**: `0x31` selects Fan 1 (`0x00`) or Fan 2 (`0x01`), `0x2F` writes discrete duty (`0–7`, `64` Disengaged, `0x80` BIOS Auto), and `0x84..0x85` reads 16-bit RPM with `> 0x1FFF` glitch suppression.
+- **12-Sensor Thermal Matrix**: Primary bank `0x78–0x7F` (sensors 1–8: `cpu`, `aps`, `npu`/`crd`, `gpu`, `no5`, `vrm`, `bat`, `skn`) + extended bank `0xC0–0xC3` (sensors 9–12: `bus`, `pci`, `pwr`, `xc3`).
 
-- Temperature refresh cycle time
-- Start minimized in the taskbar tray
-- Max read errors before the program auto shuts down
-- Log program log to file & log data to CSV file
-- Configure the fan curve in smart mode
-- Configure a second smart mode that is accessable in the tray
-- Temperature threshold to exit the manual mode
+---
 
-### Manual Fan Levels
+## Command-Line Flags, Service Mode & Global Hotkeys
 
-| Normal: | Advanced:|
-| --- | ----------- |
-| 0 - Off | 0 - Off |
-| 1 - 30% | 50 - 40% |
-| 2 - 40% | 60 - 60% |
-| 3 - 45% | 70 - 100% |
-| 4 - 50% | 80 - 100% |
-| 5 - 60% |
-| 6 - 65% |
-| 7 - 65% |
+| Flag / Shortcut | Action | Notes |
+| :--- | :--- | :--- |
+| `TPFanCtrl3.exe` | Launch Desktop Console & Tray Icon | Single-instance mutex (`Global\TPFanControlMutex01`) |
+| `TPFanCtrl3.exe -i` (`-q`) | Install Headless Windows Service | Registers `TPFanCtrl3` auto-start service (`-q` suppresses dialogs) |
+| `TPFanCtrl3.exe -u` (`-q`) | Uninstall Windows Service | Stops active service cleanly before removal |
+| `TPFanCtrl3.exe -s` | Run as Session-0 Windows Service | Dispatched by SCM; restores BIOS `0x80` on stop/shutdown |
+| `TPFanCtrl3.exe -d` | Enable Verbose Diagnostics | Streams PawnIO/EC register traces to `TPFanControl.log` |
+| `Ctrl + Shift + B / S / M` | Switch **BIOS** / **Smart** / **Manual** | Global desktop hotkeys (`Hotkeys=1` in INI) |
+| `Ctrl + Shift + 1 / 2` | Switch **Smart Mode 1** / **Smart Mode 2** | Instant thermal/acoustic preset switch |
 
-<h5>Advanced level value is converted into hex before being read by the EC, the value above is a rough estimate of what to expect</h5>
+---
 
-<h5>The 0-7 range is intended to be used as the fan levels intended by the manufacture (7 being the highest that the laptop BIOS can go), and to take full advantage of 
-the fan you'll need to enter 0-128 in hex (for example, 128 in hex is 0x80, which is entered as 80).</h5>
+## Backward-Compatible `TPFanControl.ini` Support
 
-### Additional Information
+Existing `TPFanControl.ini` files load directly with zero migration needed. Legacy `TPFanCtrl2` keys (`Level=`, `Level2=`, `SensorOffset1..12=`, `IgnoreSensors=`, `ManModeExit=`, `Lev64Norm=`, `MaxReadErrors=`, `Log2File=`, `Log2csv=`) work alongside new `TPFanCtrl3` extensions (`ModelProfile=`, `DualFanIndependent=`, `ManFanSpeed2=`, `ManualFansLinked=`, `Fan2Level=`, `ThermalProfile=`, `TransportMode=`). Built-in **INI Validator & One-Click Export** checks monotonic breakpoints, `Lev64Norm` pulsing risks, and hardware compatibility before saving.
 
-You can find additional information here on the ThinkPad Wiki: [https://thinkwiki.de/TPFanControl](https://thinkwiki.de/TPFanControl).
+---
 
+## Building from Source (Zero External Packages Required)
 
-## Building Instructions
+No NuGet packages, `vcpkg` manifests, or external SDKs are needed—only standard Windows 10/11 SDK headers and Visual Studio 2022 (`v143` C++20 toolset).
 
-Building this program requires Microsoft Visual Studio 2022 Community
+### Visual Studio 2022 / MSBuild (`x64` & `ARM64`)
+```powershell
+msbuild TPFanCtrl3.sln /p:Configuration=Release /p:Platform=x64 /m
+msbuild TPFanCtrl3.sln /p:Configuration=Release /p:Platform=ARM64 /m
+```
+Standalone executables are written to `bin\x64\Release\TPFanCtrl3.exe` and `bin\ARM64\Release\TPFanCtrl3.exe`.
 
-The project should have the correct configuration upon opening the project file `fancontrol.sln`, though you might have to manually copy and paste the `.ini` file into 
-the Debug folder to test the built program
+### CMake Presets & Unit Tests
+```powershell
+cmake --preset x64-release
+cmake --build --preset x64-release
+ctest --test-dir build/x64 -C Release --output-on-failure
+```
 
-The project currently builds with the configuration: `Debug` `Win32` (You will need admin permission to run the built program)
+---
 
-Do not build the project without TPFCIcon and TPFCIcon_noballons, they are necessary parts of the application and the main fan control software will not function without 
-them
+<div align="center">
 
-The source code of spinoff releases of the program (i.e. 2.1.5 B) for different machines are stored within the archive direcotry, you can build them by subsituting the 
-main fancontrol directory with the fancontrol directory of the desiered version. Note that TPFCIcon and TPFCIcon_noballons should stay the same for every release.
+**Keywords**: *ThinkPad Fan Control · TPFanControl Windows 11 · ThinkPad X1 Carbon Gen 8–14 Fan Control · ThinkPad P1 P16 Dual Fan Control · ThinkPad T14 T14s AMD Ryzen & Snapdragon X ARM64 · PawnIO HVCI Safe ThinkPad EC Tool*
 
-### Note
+Released into the public domain under the **Unlicense** — see [LICENSE](LICENSE).
 
-If you get Linker Tools Error LNK2026: module unsafe for SAFESEH image when building:
-
-- Go to Project properties -> Configuration Properties -> Linker -> Advanced
-- Disable option `Image has Safe Exception Handlers` (No (/SAFESEH:NO)
-
-## Running at startup (Not Recommended)
-
-You can choose to run TPFC at startup:
-
-- Right-click on fancontrol.exe and select copy
-- Press Windows-r or search for run in the start menu
-- Type `shell:startup` in the run box
-- Right click in the window that opens and select paste shortcut
-
-Note: This won't start TPFC until you reboot.
-
-
-## Uninstall
-
-Delete the folder containing the program and the ini file.
-
-That's it, there's no residual files.
-
-If you added the program to run at startup, you will have to also delete the shortcut from the start up folder.
-
-## Known Issues
-
-On single-fan devices, the fan speed will sometimes fail to show up. The problem is in the process of being fixed
-
-Sometimes the fans will fail to sync, with one ramping up and the other not.
-This will usually fix itself, but to fix it manually, switch to BIOS mode, then switch back to the desired mode
-
-It will also sometimes take a longer time for the speed to update and the fans to spin up.
-This is caused by EC management for the newer ThinkPad BIOS. There is currently no way around it.
-
-### ThinkPad P50
-
-P50 Laptop users should use the 2.1.5B release as the fan control parameters are different, but the temperature is currently broken in the build, so it is recommended to 
-use it in manual mode only
-
-### Thinkbooks
-
-Some thinkbook models have different EC address, so the program might not work
-
-## Bleeding Edge Releases
-
-FanDjango is currently refactoring, streamlining and cleaning up TPFanControl2, clarifying messages and log texts and
-also adding some enhancements as requested by users in the issues here in this repo. These are **early beta** released under
-FanDjango's [V2.3.9 release](https://github.com/FanDjango/TPFanCtrl2/releases/tag/V2.3.9). When sufficient feedback is
-received these may be incorporated into the main trunk here.
-
-Confirmed support for: P53, Z13, Z16 Gen 1, Z16 Gen 2, P16 Gen1 AMD, T16 Gen1 AMD, X1 carbon gen12, X230T, P1 Gen7
-
-### Contributing
-
-Please open a pull request and have at lease one review to merge it into main
-
-By doing so, you agree to dedicate your contribution to the public domain. In compliance with the Unlicense license, you must agree to the following:
-
-> I dedicate any and all copyright interest in this software to the
-public domain. I make this dedication for the benefit of the public at
-large and to the detriment of my heirs and successors. I intend this
-dedication to be an overt act of relinquishment in perpetuity of all
-present and future rights to this software under copyright law.
-
-For more information, please refer to <http://unlicense.org/>
-
-## Licensing
-This program is under the Unlicense "license"
-
-This means that the software is released into the public domain, and therefore does not technically have a license
-
-The author claims no copyright, copyleft, license or whatsoever for the program itself. You may use, reuse or distribute its binaries or source code in any desired way 
-or form, Useage of binaries or source shall be entirely and without exception at your own risk.
+</div>

@@ -1,0 +1,170 @@
+#pragma once
+
+#include "../core/Types.hpp"
+#include "ClassicDialogWindow.hpp"
+
+#include <optional>
+#include <string>
+#include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <d2d1.h>
+#include <dwrite.h>
+#endif
+
+namespace tpfan {
+
+class ModernConsoleWindow {
+public:
+    ModernConsoleWindow() = default;
+    ~ModernConsoleWindow();
+
+#ifdef _WIN32
+    bool Create(HINSTANCE hInstance, WindowCallbacks callbacks, bool stayOnTop);
+    void Show(bool visible);
+    void SyncFromState(
+        const TelemetrySnapshot& snap,
+        const AppConfig& cfg,
+        const ThinkPadModelProfile& model,
+        const ValidationReport& validation,
+        const std::string& iniPreview);
+    HWND Hwnd() const { return hwnd_; }
+
+private:
+    enum class StageTab { Curves = 0, Catalog = 1, IniValidator = 2 };
+    enum class DragTarget { None = 0, Fan1Slider, Fan2Slider, CurveNode };
+
+    struct HitRect {
+        D2D1_RECT_F rect{};
+        std::string action;
+        int arg1 = 0;
+        int arg2 = 0;
+        std::string strArg;
+        bool useSizeCursor = false;
+    };
+
+    struct CurveNodeHit {
+        float cx = 0.0f;
+        float cy = 0.0f;
+        int fanIndex = 0;
+        int pointIdx = 0;
+    };
+
+    static LRESULT CALLBACK WndProcStatic(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+    LRESULT HandleMessage(UINT msg, WPARAM wp, LPARAM lp);
+
+    bool CreateDeviceResources();
+    void DiscardDeviceResources();
+    void Render();
+    void OnPointerDown(float x, float y);
+    void OnPointerMove(float x, float y);
+    void OnPointerUp(float x, float y);
+    void OnWheel(int delta);
+    void OnKeyDown(WPARAM vk);
+
+    void UpdateSliderFromPoint(int fanIndex, float x);
+    void UpdateCurveNodeFromPoint(float x, float y);
+    int MapXToSliderLevel(float x, const D2D1_RECT_F& trackRect) const;
+
+    void FillChamferedPanel(
+        const D2D1_RECT_F& rect,
+        float cut,
+        ID2D1Brush* fill,
+        ID2D1Brush* border,
+        ID2D1Brush* cornerAccent = nullptr);
+
+    void DrawArcTachometer(
+        D2D1_POINT_2F center,
+        float radius,
+        int rpm,
+        int maxRpm,
+        uint8_t ctrlByte,
+        const std::wstring& title,
+        ID2D1SolidColorBrush* accentBrush,
+        bool enabled);
+
+    void DrawFanSlider(
+        const D2D1_RECT_F& cardRect,
+        int fanIndex,
+        int level,
+        bool enabled,
+        bool linkedBadge,
+        const std::wstring& label,
+        ID2D1SolidColorBrush* accentBrush,
+        D2D1_RECT_F& outTrackRect);
+
+    void DrawTextStr(
+        const std::wstring& text,
+        const D2D1_RECT_F& rect,
+        IDWriteTextFormat* fmt,
+        ID2D1SolidColorBrush* brush,
+        DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_LEADING);
+
+    HWND hwnd_ = nullptr;
+    HINSTANCE hInstance_ = nullptr;
+    WindowCallbacks callbacks_;
+
+    ID2D1Factory* d2dFactory_ = nullptr;
+    IDWriteFactory* dwFactory_ = nullptr;
+    ID2D1HwndRenderTarget* rt_ = nullptr;
+
+    IDWriteTextFormat* fmtUi_ = nullptr;
+    IDWriteTextFormat* fmtUiBold_ = nullptr;
+    IDWriteTextFormat* fmtTitle_ = nullptr;
+    IDWriteTextFormat* fmtMono_ = nullptr;
+    IDWriteTextFormat* fmtMonoSmall_ = nullptr;
+    IDWriteTextFormat* fmtMetric_ = nullptr;
+
+    ID2D1SolidColorBrush* brBg_ = nullptr;
+    ID2D1SolidColorBrush* brWell_ = nullptr;
+    ID2D1SolidColorBrush* brSurface_ = nullptr;
+    ID2D1SolidColorBrush* brSubtle_ = nullptr;
+    ID2D1SolidColorBrush* brHover_ = nullptr;
+    ID2D1SolidColorBrush* brBorder_ = nullptr;
+    ID2D1SolidColorBrush* brGrid_ = nullptr;
+    ID2D1SolidColorBrush* brText_ = nullptr;
+    ID2D1SolidColorBrush* brMuted_ = nullptr;
+    ID2D1SolidColorBrush* brCrimson_ = nullptr;
+    ID2D1SolidColorBrush* brCrimsonGlow_ = nullptr;
+    ID2D1SolidColorBrush* brCyan_ = nullptr;
+    ID2D1SolidColorBrush* brCyanGlow_ = nullptr;
+    ID2D1SolidColorBrush* brYellow_ = nullptr;
+    ID2D1SolidColorBrush* brYellowGlow_ = nullptr;
+    ID2D1SolidColorBrush* brMint_ = nullptr;
+
+    TelemetrySnapshot snap_;
+    AppConfig cfg_;
+    ThinkPadModelProfile model_;
+    ValidationReport validation_;
+    std::string iniPreview_;
+
+    StageTab activeTab_ = StageTab::Curves;
+    int selectedCurveFan_ = 0; // 0 = Fan 1, 1 = Fan 2
+    std::optional<ThinkPadSeries> filterSeries_;
+    std::optional<CpuArchitecture> filterArch_;
+    int catalogScroll_ = 0;
+    int iniScroll_ = 0;
+
+    std::vector<HitRect> hitRects_;
+    std::vector<CurveNodeHit> curveNodes_;
+    D2D1_RECT_F fan1TrackRect_{};
+    D2D1_RECT_F fan2TrackRect_{};
+    D2D1_RECT_F chartRect_{};
+
+    DragTarget dragTarget_ = DragTarget::None;
+    int dragNodeFan_ = 0;
+    int dragNodeIdx_ = -1;
+    int hoverHitIdx_ = -1;
+    int hoverNodeIdx_ = -1;
+    bool mouseTracked_ = false;
+#endif
+};
+
+} // namespace tpfan
