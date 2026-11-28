@@ -26,8 +26,9 @@ public:
     ~MiniHudWindow();
 
 #ifdef _WIN32
-    bool Create(HINSTANCE hInstance, WindowCallbacks callbacks);
+    bool Create(HINSTANCE hInstance, WindowCallbacks callbacks, bool stayOnTop);
     void Show(bool visible);
+    void SetStayOnTop(bool stayOnTop);
     void SyncFromState(
         const TelemetrySnapshot& snap,
         const AppConfig& cfg,
@@ -48,6 +49,9 @@ private:
 
     bool CreateDeviceResources();
     void DiscardDeviceResources();
+    void EnsureAnimTimer();
+    void StopAnimTimer();
+    void ClampToWorkArea();
     void StepAnimation();
     void Render();
     void DrawMiniArc(
@@ -59,6 +63,15 @@ private:
         ID2D1SolidColorBrush* accent,
         bool enabled);
 
+    struct ArcGeoEntry {
+        int keyR = 0;
+        int keyDeg0 = 0;
+        int keyDeg1 = 0;
+        ID2D1PathGeometry* geo = nullptr;
+    };
+
+    ID2D1PathGeometry* GetOrCreateArcGeo(float radius, float deg0, float deg1);
+
     HWND hwnd_ = nullptr;
     HINSTANCE hInstance_ = nullptr;
     WindowCallbacks callbacks_;
@@ -67,6 +80,10 @@ private:
     IDWriteFactory* dwFactory_ = nullptr;
     ID2D1HwndRenderTarget* rt_ = nullptr;
     ID2D1StrokeStyle* roundStroke_ = nullptr;
+    ID2D1PathGeometry* cachedFrameGeo_ = nullptr;
+    std::vector<ArcGeoEntry> arcGeoCache_;
+    float cachedFrameW_ = 0.0f;
+    float cachedFrameH_ = 0.0f;
 
     IDWriteTextFormat* fmtUiBold_ = nullptr;
     IDWriteTextFormat* fmtMono_ = nullptr;

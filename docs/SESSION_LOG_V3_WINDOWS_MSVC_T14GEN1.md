@@ -619,7 +619,7 @@ Stop-Service TPFanCtrl3      -> Status: Stopped
 | `CMakePresets.json` | generator → `Visual Studio 18 2026`; removed unused `CMAKE_BUILD_TYPE` cache vars |
 | `CMakeLists.txt` | CXX26→`/std:c++latest` mapping for MSVC; `UNICODE _UNICODE NOMINMAX`; `/MANIFEST:NO` |
 | `TPFanCtrl3.vcxproj` | toolset `v143`→`v145`; `NOMINMAX;UNICODE;_UNICODE` preprocessor; project-level `GenerateManifest=false` |
-| `.gitignore` | added `build/`, `bin/`, `obj/` |
+| `.gitignore` | added `build/`, `bin/`, `obj/`, `dist/` |
 | `src/core/Types.hpp` | `EcRawState::rpmValid` ("no tachometer" state) |
 | `src/core/SmartCurveEngine.cpp` | stall detection gated on `raw.rpmValid` |
 | `src/hal/WinAcpiWmiTransport.cpp` | removed hardcoded 46 °C and synthesised RPM; invalid read on 0 zones; `rpmValid=false` |
@@ -633,7 +633,8 @@ Stop-Service TPFanCtrl3      -> Status: Stopped
 | `src/win/ThermalGlitchEffect.cpp` | capture and emit `D3DCompile` `errorBlob` (both profiles); dynamic `d3dcompiler_47.dll` load (O-5) |
 | `src/win/main.cpp` | log host message-only window creation result; SEH crash BIOS `0x80` safety restore |
 | `tests/CoreTests.cpp` | `#undef NDEBUG` (asserts actually run); `NoTachometerTransport` + suites 13–14 |
-| `README.md` | documented Interactive Web Simulation & INI Tuning Console launch/usage |
+| `README.md`, `docs/screenshots/*.png` | documented Interactive Web Simulation + screenshots and Release Candidate `.exe` packaging/install flow |
+| `packaging/*.ps1` | added Windows Release Candidate builder (`Build-ReleaseCandidate.ps1`) and elevated `Install`/`Uninstall` scripts (`Program Files`, Start Menu, `-i`/`-u` service, PawnIO check) |
 
 Nothing in `legacy/` was touched. No workflows were added. No third-party libraries were
 added; PawnIO is the documented Tier 2 driver.

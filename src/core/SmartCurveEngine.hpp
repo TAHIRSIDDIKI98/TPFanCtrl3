@@ -31,6 +31,8 @@ public:
     void SetTransport(std::shared_ptr<IEcTransport> transport, bool sandboxActive);
     void SetSandboxWorkloadState(int cpuPct, int gpuPct, int ambientC);
     void SetLastSavedIniTime(const std::string& ts);
+    void SetFanSensorSource(int fanIndex, const std::string& source);
+    void SetHostStatus(bool isElevated, bool serviceInstalled, bool serviceRunning);
     void OnLidStateChanged(bool closed);
     void ToggleBluetooth();
 
@@ -52,6 +54,7 @@ public:
         bool forceResetToZero);
 
 private:
+    void RebuildCaches();
     void AppendLog(const std::string& timestampStr, const std::string& text);
     void AppendEmergencyLog(const std::string& timestampStr, const std::string& text);
     bool WriteFanCommand(const std::string& source, int fanIndex, int level, const std::string& timestampStr);
@@ -62,6 +65,13 @@ private:
     std::shared_ptr<IEcTransport> transport_;
     TelemetrySnapshot snapshot_;
     std::array<int, 12> prevSensorTemps_{};
+    std::array<bool, 12> cachedIgnoredSensors_{};
+    std::array<bool, 12> cachedIsCpu_{};
+    std::array<bool, 12> cachedIsGpu_{};
+    std::vector<SmartLevelPoint> cachedCurve1_;
+    std::vector<SmartLevelPoint> cachedCurve2_;
+    std::vector<SmartLevelPoint> cachedFan2Curve1_;
+    std::vector<SmartLevelPoint> cachedFan2Curve2_;
     int fanCount_ = 2;
     int fanStallCycles_ = 0;
     bool wasEmergencyActive_ = false;

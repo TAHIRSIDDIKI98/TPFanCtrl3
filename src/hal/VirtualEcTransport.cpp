@@ -50,6 +50,7 @@ int VirtualEcTransport::LevelToRpm(int level, int maxRpm, int tempC) {
 }
 
 bool VirtualEcTransport::ReadTelemetry(EcRawState& outState) {
+    outState = EcRawState{};
     if (failNextRead_) {
         failNextRead_ = false;
         outState.valid = false;

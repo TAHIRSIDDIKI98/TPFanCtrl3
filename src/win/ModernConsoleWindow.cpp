@@ -26,10 +26,7 @@ namespace tpfan {
 
 ModernConsoleWindow::~ModernConsoleWindow() {
 #ifdef _WIN32
-    if (hwnd_ && animRunning_) {
-        KillTimer(hwnd_, kAnimTimerId);
-        animRunning_ = false;
-    }
+    StopAnimTimer();
     DiscardDeviceResources();
     if (roundStroke_) roundStroke_->Release();
     if (fmtUi_) fmtUi_->Release();
@@ -159,20 +156,54 @@ bool ModernConsoleWindow::Create(HINSTANCE hInstance, WindowCallbacks callbacks,
     return true;
 }
 
+void ModernConsoleWindow::EnsureAnimTimer() {
+    if (hwnd_ && !animRunning_ && !isMinimized_ && IsWindowVisible(hwnd_)) {
+        SetTimer(hwnd_, kAnimTimerId, 16, nullptr);
+        animRunning_ = true;
+    }
+}
+
+void ModernConsoleWindow::StopAnimTimer() {
+    if (hwnd_ && animRunning_) {
+        KillTimer(hwnd_, kAnimTimerId);
+        animRunning_ = false;
+    }
+}
+
+void ModernConsoleWindow::ShowToast(const std::wstring& msg) {
+    toastMessage_ = msg;
+    toastFramesRemaining_ = 140; // ~2.2 seconds at 60 FPS
+    EnsureAnimTimer();
+    if (hwnd_ && IsWindowVisible(hwnd_)) {
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+bool ModernConsoleWindow::MatchesFocusTarget(const HitRect& h) const {
+    return keyboardFocusVisible_ &&
+           !focusAction_.empty() &&
+           h.action == focusAction_ &&
+           h.arg1 == focusArg1_ &&
+           h.arg2 == focusArg2_ &&
+           h.strArg == focusStrArg_;
+}
+
 void ModernConsoleWindow::Show(bool visible) {
     if (!hwnd_) return;
     ShowWindow(hwnd_, visible ? SW_SHOW : SW_HIDE);
     if (visible && !isMinimized_) {
         SetForegroundWindow(hwnd_);
-        if (!animRunning_) {
-            SetTimer(hwnd_, kAnimTimerId, 16, nullptr);
-            animRunning_ = true;
-        }
+        EnsureAnimTimer();
         InvalidateRect(hwnd_, nullptr, FALSE);
-    } else if (animRunning_) {
-        KillTimer(hwnd_, kAnimTimerId);
-        animRunning_ = false;
+    } else {
+        StopAnimTimer();
     }
+}
+
+void ModernConsoleWindow::SetStayOnTop(bool stayOnTop) {
+    if (!hwnd_) return;
+    SetWindowPos(hwnd_, stayOnTop ? HWND_TOPMOST : HWND_NOTOPMOST,
+                 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 }
 
 void ModernConsoleWindow::SyncFromState(
@@ -193,6 +224,12 @@ void ModernConsoleWindow::SyncFromState(
     validation_ = validation;
     iniPreview_ = iniPreview;
     if (hwnd_ && IsWindowVisible(hwnd_)) {
+        if (snap_.overheatAlert || snap_.emergencyActive || snap_.glitchActive ||
+            toastFramesRemaining_ > 0 ||
+            animFan1Rpm_ != static_cast<float>(snap_.fan1Rpm) ||
+            animFan2Rpm_ != static_cast<float>(snap_.fan2Rpm)) {
+            EnsureAnimTimer();
+        }
         InvalidateRect(hwnd_, nullptr, FALSE);
     }
 }
@@ -410,6 +447,15 @@ void ModernConsoleWindow::DiscardDeviceResources() {
     rel(brAmber_);
     rel(brMint_);
     rel(brSpectrumGrad_);
+    for (auto& entry : chamferGeoCache_) {
+        if (entry.geo) entry.geo->Release();
+    }
+    chamferGeoCache_.clear();
+    for (auto& entry : arcGeoCache_) {
+        if (entry.geo) entry.geo->Release();
+    }
+    arcGeoCache_.clear();
+    rel(cachedThumbGeo_);
     rel(glitchEffect_);
     rel(sceneBitmap_);
     rel(targetBitmap_);
@@ -421,6 +467,14 @@ void ModernConsoleWindow::DiscardDeviceResources() {
 
 void ModernConsoleWindow::StepAnimation() {
     bool dirty = snap_.overheatAlert || snap_.emergencyActive || snap_.glitchActive;
+
+    if (toastFramesRemaining_ > 0) {
+        --toastFramesRemaining_;
+        if (toastFramesRemaining_ == 0) {
+            toastMessage_.clear();
+        }
+        dirty = true;
+    }
 
     const float t1 = static_cast<float>(snap_.fan1Rpm);
     const float t2 = static_cast<float>(snap_.fan2Rpm);
@@ -479,6 +533,8 @@ void ModernConsoleWindow::StepAnimation() {
 
     if (dirty && hwnd_ && IsWindowVisible(hwnd_)) {
         InvalidateRect(hwnd_, nullptr, FALSE);
+    } else if (!dirty) {
+        StopAnimTimer();
     }
 }
 
@@ -495,31 +551,57 @@ void ModernConsoleWindow::DrawTextStr(
                    D2D1_DRAW_TEXT_OPTIONS_CLIP);
 }
 
+ID2D1PathGeometry* ModernConsoleWindow::GetOrCreateChamferGeo(float w, float h, float cut) {
+    if (!d2dFactory_ || w <= 1.0f || h <= 1.0f) return nullptr;
+    const int kw = static_cast<int>(std::round(w * 2.0f));
+    const int kh = static_cast<int>(std::round(h * 2.0f));
+    const int kc = static_cast<int>(std::round(cut * 2.0f));
+    for (const auto& entry : chamferGeoCache_) {
+        if (entry.keyW == kw && entry.keyH == kh && entry.keyCut == kc) {
+            return entry.geo;
+        }
+    }
+    if (chamferGeoCache_.size() >= 96) {
+        for (auto& entry : chamferGeoCache_) {
+            if (entry.geo) entry.geo->Release();
+        }
+        chamferGeoCache_.clear();
+    }
+    ID2D1PathGeometry* geo = nullptr;
+    if (SUCCEEDED(d2dFactory_->CreatePathGeometry(&geo))) {
+        ID2D1GeometrySink* sink = nullptr;
+        if (SUCCEEDED(geo->Open(&sink))) {
+            sink->BeginFigure(D2D1::Point2F(cut, 0.0f), D2D1_FIGURE_BEGIN_FILLED);
+            sink->AddLine(D2D1::Point2F(w, 0.0f));
+            sink->AddLine(D2D1::Point2F(w, h - cut));
+            sink->AddLine(D2D1::Point2F(w - cut, h));
+            sink->AddLine(D2D1::Point2F(0.0f, h));
+            sink->AddLine(D2D1::Point2F(0.0f, cut));
+            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink->Close();
+            sink->Release();
+        }
+        chamferGeoCache_.push_back({kw, kh, kc, geo});
+    }
+    return geo;
+}
+
 void ModernConsoleWindow::FillChamferedPanel(
     const D2D1_RECT_F& r,
     float cut,
     ID2D1Brush* fill,
     ID2D1Brush* border,
-    ID2D1Brush* cornerAccent) {
+    ID2D1Brush* cornerAccent,
+    bool drawFocusRing) {
     if (!rt_ || !d2dFactory_) return;
-    const float c = std::min(cut, std::min((r.right - r.left) * 0.25f, (r.bottom - r.top) * 0.25f));
-    ID2D1PathGeometry* geo = nullptr;
-    if (SUCCEEDED(d2dFactory_->CreatePathGeometry(&geo))) {
-        ID2D1GeometrySink* sink = nullptr;
-        if (SUCCEEDED(geo->Open(&sink))) {
-            sink->BeginFigure(D2D1::Point2F(r.left + c, r.top), D2D1_FIGURE_BEGIN_FILLED);
-            sink->AddLine(D2D1::Point2F(r.right, r.top));
-            sink->AddLine(D2D1::Point2F(r.right, r.bottom - c));
-            sink->AddLine(D2D1::Point2F(r.right - c, r.bottom));
-            sink->AddLine(D2D1::Point2F(r.left, r.bottom));
-            sink->AddLine(D2D1::Point2F(r.left, r.top + c));
-            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
-            sink->Close();
-            sink->Release();
-        }
+    const float w = std::max(1.0f, r.right - r.left);
+    const float h = std::max(1.0f, r.bottom - r.top);
+    const float c = std::min(cut, std::min(w * 0.25f, h * 0.25f));
+    if (ID2D1PathGeometry* geo = GetOrCreateChamferGeo(w, h, c)) {
+        rt_->SetTransform(D2D1::Matrix3x2F::Translation(r.left, r.top));
         if (fill) rt_->FillGeometry(geo, fill);
         if (border) rt_->DrawGeometry(geo, border, 1.0f);
-        geo->Release();
+        rt_->SetTransform(D2D1::Matrix3x2F::Identity());
     }
 
     if (cornerAccent) {
@@ -528,6 +610,51 @@ void ModernConsoleWindow::FillChamferedPanel(
         rt_->DrawLine(D2D1::Point2F(r.left, r.bottom - 12.0f), D2D1::Point2F(r.left, r.bottom), cornerAccent, 2.0f);
         rt_->DrawLine(D2D1::Point2F(r.left, r.bottom), D2D1::Point2F(r.left + 12.0f, r.bottom), cornerAccent, 2.0f);
     }
+
+    if (drawFocusRing && brCyan_) {
+        rt_->DrawRectangle(D2D1::RectF(r.left - 1.5f, r.top - 1.5f, r.right + 1.5f, r.bottom + 1.5f),
+                           brCyan_, 1.5f);
+    }
+}
+
+ID2D1PathGeometry* ModernConsoleWindow::GetOrCreateArcGeo(float radius, float deg0, float deg1) {
+    if (!d2dFactory_ || deg1 <= deg0 + 0.5f || radius <= 1.0f) return nullptr;
+    const int kr = static_cast<int>(std::round(radius * 2.0f));
+    const int kd0 = static_cast<int>(std::round(deg0 * 2.0f));
+    const int kd1 = static_cast<int>(std::round(deg1 * 2.0f));
+    for (const auto& entry : arcGeoCache_) {
+        if (entry.keyR == kr && entry.keyDeg0 == kd0 && entry.keyDeg1 == kd1) {
+            return entry.geo;
+        }
+    }
+    if (arcGeoCache_.size() >= 96) {
+        for (auto& entry : arcGeoCache_) {
+            if (entry.geo) entry.geo->Release();
+        }
+        arcGeoCache_.clear();
+    }
+    ID2D1PathGeometry* geo = nullptr;
+    if (SUCCEEDED(d2dFactory_->CreatePathGeometry(&geo))) {
+        ID2D1GeometrySink* sink = nullptr;
+        if (SUCCEEDED(geo->Open(&sink))) {
+            const float qDeg0 = static_cast<float>(kd0) * 0.5f;
+            const float qDeg1 = static_cast<float>(kd1) * 0.5f;
+            const auto p0 = PolarPoint({0.0f, 0.0f}, radius, qDeg0);
+            const auto p1 = PolarPoint({0.0f, 0.0f}, radius, qDeg1);
+            sink->BeginFigure(p0, D2D1_FIGURE_BEGIN_HOLLOW);
+            D2D1_ARC_SEGMENT arc{};
+            arc.point = p1;
+            arc.size = D2D1::SizeF(radius, radius);
+            arc.sweepDirection = D2D1_SWEEP_DIRECTION_CLOCKWISE;
+            arc.arcSize = ((qDeg1 - qDeg0) > 180.0f) ? D2D1_ARC_SIZE_LARGE : D2D1_ARC_SIZE_SMALL;
+            sink->AddArc(&arc);
+            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+            sink->Close();
+            sink->Release();
+        }
+        arcGeoCache_.push_back({kr, kd0, kd1, geo});
+    }
+    return geo;
 }
 
 void ModernConsoleWindow::DrawArcTachometer(
@@ -544,26 +671,10 @@ void ModernConsoleWindow::DrawArcTachometer(
     const float sweepTotal = 240.0f;
 
     auto drawArcSpan = [&](float deg0, float deg1, ID2D1Brush* br, float width) {
-        if (!d2dFactory_ || deg1 <= deg0 + 0.5f) return;
-        ID2D1PathGeometry* geo = nullptr;
-        if (SUCCEEDED(d2dFactory_->CreatePathGeometry(&geo))) {
-            ID2D1GeometrySink* sink = nullptr;
-            if (SUCCEEDED(geo->Open(&sink))) {
-                const auto p0 = PolarPoint(center, radius, deg0);
-                const auto p1 = PolarPoint(center, radius, deg1);
-                sink->BeginFigure(p0, D2D1_FIGURE_BEGIN_HOLLOW);
-                D2D1_ARC_SEGMENT arc{};
-                arc.point = p1;
-                arc.size = D2D1::SizeF(radius, radius);
-                arc.sweepDirection = D2D1_SWEEP_DIRECTION_CLOCKWISE;
-                arc.arcSize = ((deg1 - deg0) > 180.0f) ? D2D1_ARC_SIZE_LARGE : D2D1_ARC_SIZE_SMALL;
-                sink->AddArc(&arc);
-                sink->EndFigure(D2D1_FIGURE_END_OPEN);
-                sink->Close();
-                sink->Release();
-            }
+        if (ID2D1PathGeometry* geo = GetOrCreateArcGeo(radius, deg0, deg1)) {
+            rt_->SetTransform(D2D1::Matrix3x2F::Translation(center.x, center.y));
             rt_->DrawGeometry(geo, br, width, roundStroke_);
-            geo->Release();
+            rt_->SetTransform(D2D1::Matrix3x2F::Identity());
         }
     };
 
@@ -659,25 +770,34 @@ void ModernConsoleWindow::DrawFanSlider(
     }
 
     if (enabled && d2dFactory_) {
-        ID2D1PathGeometry* thumb = nullptr;
-        if (SUCCEEDED(d2dFactory_->CreatePathGeometry(&thumb))) {
+        if (!cachedThumbGeo_ && SUCCEEDED(d2dFactory_->CreatePathGeometry(&cachedThumbGeo_))) {
             ID2D1GeometrySink* sink = nullptr;
-            if (SUCCEEDED(thumb->Open(&sink))) {
-                sink->BeginFigure(D2D1::Point2F(thumbX, trackY - 8.0f), D2D1_FIGURE_BEGIN_FILLED);
-                sink->AddLine(D2D1::Point2F(thumbX + 7.0f, trackY));
-                sink->AddLine(D2D1::Point2F(thumbX, trackY + 8.0f));
-                sink->AddLine(D2D1::Point2F(thumbX - 7.0f, trackY));
+            if (SUCCEEDED(cachedThumbGeo_->Open(&sink))) {
+                sink->BeginFigure(D2D1::Point2F(0.0f, -8.0f), D2D1_FIGURE_BEGIN_FILLED);
+                sink->AddLine(D2D1::Point2F(7.0f, 0.0f));
+                sink->AddLine(D2D1::Point2F(0.0f, 8.0f));
+                sink->AddLine(D2D1::Point2F(-7.0f, 0.0f));
                 sink->EndFigure(D2D1_FIGURE_END_CLOSED);
                 sink->Close();
                 sink->Release();
             }
-            rt_->FillGeometry(thumb, brBg_);
-            rt_->DrawGeometry(thumb, accentBrush, 2.0f);
-            thumb->Release();
         }
-        hitRects_.push_back({D2D1::RectF(outTrackRect.left - 6.0f, outTrackRect.top - 2.0f,
-                                          outTrackRect.right + 6.0f, outTrackRect.bottom + 2.0f),
-                             fanIndex == 0 ? "slider_fan1" : "slider_fan2", fanIndex, 0, "", true});
+        if (cachedThumbGeo_) {
+            rt_->SetTransform(D2D1::Matrix3x2F::Translation(thumbX, trackY));
+            rt_->FillGeometry(cachedThumbGeo_, brBg_);
+            rt_->DrawGeometry(cachedThumbGeo_, accentBrush, 2.0f);
+            rt_->SetTransform(D2D1::Matrix3x2F::Identity());
+        }
+        const HitRect hr{
+            D2D1::RectF(outTrackRect.left - 6.0f, outTrackRect.top - 2.0f,
+                        outTrackRect.right + 6.0f, outTrackRect.bottom + 2.0f),
+            fanIndex == 0 ? "slider_fan1" : "slider_fan2", fanIndex, 0, "", true};
+        if (MatchesFocusTarget(hr) && brCyan_) {
+            rt_->DrawRectangle(D2D1::RectF(hr.rect.left - 1.0f, hr.rect.top - 1.0f,
+                                           hr.rect.right + 1.0f, hr.rect.bottom + 1.0f),
+                               brCyan_, 1.5f);
+        }
+        hitRects_.push_back(hr);
     }
 
     DrawTextStr(L"0    1    2    3    4    5    6    7   MAX  BIOS",
@@ -696,12 +816,12 @@ void ModernConsoleWindow::DrawSimSlider(
     bool enabled,
     ID2D1SolidColorBrush* accentBrush,
     D2D1_RECT_F& outTrackRect) {
-    DrawTextStr(label, D2D1::RectF(rowRect.left, rowRect.top, rowRect.right - 90.0f, rowRect.top + 18.0f),
+    DrawTextStr(label, D2D1::RectF(rowRect.left, rowRect.top, rowRect.right - 90.0f, rowRect.top + 16.0f),
                 fmtUiBold_, enabled ? accentBrush : brMuted_);
-    DrawTextStr(valLabel, D2D1::RectF(rowRect.right - 90.0f, rowRect.top, rowRect.right, rowRect.top + 18.0f),
+    DrawTextStr(valLabel, D2D1::RectF(rowRect.right - 90.0f, rowRect.top, rowRect.right, rowRect.top + 16.0f),
                 fmtMono_, enabled ? brText_ : brMuted_, DWRITE_TEXT_ALIGNMENT_TRAILING);
 
-    outTrackRect = D2D1::RectF(rowRect.left + 4.0f, rowRect.top + 22.0f, rowRect.right - 4.0f, rowRect.top + 42.0f);
+    outTrackRect = D2D1::RectF(rowRect.left + 4.0f, rowRect.top + 18.0f, rowRect.right - 4.0f, rowRect.top + 38.0f);
     const float trackY = (outTrackRect.top + outTrackRect.bottom) * 0.5f;
     const float trackW = std::max(1.0f, outTrackRect.right - outTrackRect.left);
     const float norm = std::clamp(static_cast<float>(value - minVal) / static_cast<float>(std::max(1, maxVal - minVal)), 0.0f, 1.0f);
@@ -714,7 +834,13 @@ void ModernConsoleWindow::DrawSimSlider(
         rt_->DrawLine(D2D1::Point2F(outTrackRect.left, trackY), D2D1::Point2F(thumbX, trackY), accentBrush, 3.0f);
         rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(thumbX, trackY), 6.0f, 6.0f), brBg_);
         rt_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(thumbX, trackY), 6.0f, 6.0f), accentBrush, 2.0f);
-        hitRects_.push_back({outTrackRect, action, minVal, maxVal, "", true});
+        const HitRect hr{outTrackRect, action, minVal, maxVal, "", true};
+        if (MatchesFocusTarget(hr) && brCyan_) {
+            rt_->DrawRectangle(D2D1::RectF(outTrackRect.left - 2.0f, outTrackRect.top - 1.0f,
+                                           outTrackRect.right + 2.0f, outTrackRect.bottom + 1.0f),
+                               brCyan_, 1.4f);
+        }
+        hitRects_.push_back(hr);
     }
 }
 
@@ -750,12 +876,14 @@ void ModernConsoleWindow::Render() {
                           ID2D1SolidColorBrush* activeAccent = nullptr) {
         const int idx = static_cast<int>(hitRects_.size());
         const bool hovered = (idx == hoverHitIdx_);
+        const HitRect hr{r, action, arg1, arg2, sarg, false};
+        const bool focused = MatchesFocusTarget(hr);
         ID2D1SolidColorBrush* accent = activeAccent ? activeAccent : brCyan_;
         ID2D1SolidColorBrush* fill = primary ? brCrimson_ : (active ? brSubtle_ : (hovered ? brHover_ : brWell_));
         ID2D1SolidColorBrush* border = primary ? brCrimson_ : (active ? accent : (hovered ? brMuted_ : brBorder_));
-        FillChamferedPanel(r, 5.0f, fill, border, active ? accent : nullptr);
+        FillChamferedPanel(r, 5.0f, fill, border, active ? accent : nullptr, focused);
         DrawTextStr(label, r, fmtUiBold_, primary ? brText_ : (active ? accent : brText_), DWRITE_TEXT_ALIGNMENT_CENTER);
-        hitRects_.push_back({r, action, arg1, arg2, sarg, false});
+        hitRects_.push_back(hr);
     };
 
     // =========================================================================
@@ -776,44 +904,67 @@ void ModernConsoleWindow::Render() {
         brCrimson_->SetOpacity(1.0f);
     }
 
-    const float rightControlsStart = W - 716.0f;
+    const bool compactBar = (W < 1230.0f);
+    const float gap = 5.0f;
+    float rx = W - 12.0f;
+    auto pushRightBtn = [&](float w, const std::wstring& lbl, bool active, bool primary,
+                            const std::string& act, int a1 = 0, int a2 = 0, const std::string& sa = "",
+                            ID2D1SolidColorBrush* acc = nullptr) {
+        rx -= w;
+        drawButton({rx, 11.0f, rx + w, 41.0f}, lbl, active, primary, act, a1, a2, sa, acc);
+        rx -= gap;
+    };
+
+    pushRightBtn(compactBar ? 74.0f : 92.0f, compactBar ? L"Save .ini" : L"Export INI", false, true, "export_ini");
+    pushRightBtn(compactBar ? 62.0f : 72.0f, L"Classic", false, false, "toggle_classic");
+    pushRightBtn(compactBar ? 54.0f : 76.0f, compactBar ? L"HUD" : L"Mini HUD", false, false, "toggle_minihud", 0, 0, "", brYellow_);
+    pushRightBtn(38.0f, cfg_.fahrenheit ? L"°F" : L"°C", cfg_.fahrenheit, false, "toggle_unit");
+    pushRightBtn(compactBar ? 66.0f : 84.0f,
+                 cfg_.autoPowerSwitch ? (snap_.onAcPower ? L"AC Auto" : L"BAT Auto") : L"AC/BAT",
+                 cfg_.autoPowerSwitch, false, "toggle_autopower", 0, 0, "", brMint_);
+    rx -= 6.0f;
+    pushRightBtn(compactBar ? 52.0f : 64.0f, compactBar ? L"MAN" : L"Manual",
+                 snap_.currentMode == FanMode::Manual, false, "mode", 3, 0, "", brYellow_);
+    pushRightBtn(compactBar ? 48.0f : 64.0f, compactBar ? L"SM 2" : L"Smart 2",
+                 snap_.currentMode == FanMode::Smart && snap_.smartProfileIndex == 1, false, "smart", 1);
+    pushRightBtn(compactBar ? 48.0f : 64.0f, compactBar ? L"SM 1" : L"Smart 1",
+                 snap_.currentMode == FanMode::Smart && snap_.smartProfileIndex == 0, false, "smart", 0);
+    pushRightBtn(compactBar ? 46.0f : 52.0f, L"BIOS",
+                 snap_.currentMode == FanMode::Bios, false, "mode", 1);
+
+    float metaRight = std::max(200.0f, rx - 6.0f);
+    if (snap_.emergencyActive && emergencyDismissed_) {
+        const float emW = compactBar ? 92.0f : 114.0f;
+        drawButton({metaRight - emW, 11.0f, metaRight, 41.0f},
+                   compactBar ? L"! EMERG" : L"! EMERGENCY", true, true, "em_reopen");
+        metaRight -= (emW + 8.0f);
+    }
+    if (toastFramesRemaining_ > 0 && !toastMessage_.empty() && metaRight > 390.0f) {
+        const float toastW = std::min(196.0f, metaRight - 220.0f);
+        D2D1_RECT_F toastR{metaRight - toastW, 13.0f, metaRight, 39.0f};
+        FillChamferedPanel(toastR, 5.0f, brSubtle_, brMint_, nullptr);
+        DrawTextStr(toastMessage_, toastR, fmtMonoSmall_, brMint_, DWRITE_TEXT_ALIGNMENT_CENTER);
+        metaRight -= (toastW + 8.0f);
+    }
+
     std::wstring headerMeta = L"TPFANCTRL3 · " + ToWide(model_.modelName) + L" · " +
                               ToWide(snap_.transportLabel) + L" · " +
                               (snap_.onAcPower ? L"AC" : L"BAT");
+    if (!snap_.isElevated) {
+        headerMeta += L" · [STD USER]";
+    }
+    if (cfg_.activeMode == 0) {
+        headerMeta += L" · [PASSIVE]";
+    }
     if (snap_.emergencyActive) {
-        headerMeta = L"EMERGENCY PROTOCOL · " + headerMeta;
+        headerMeta = L"EMERGENCY · " + headerMeta;
     } else if (snap_.glitchActive) {
         headerMeta = L"HIGH TEMP · " + headerMeta;
     } else if (!snap_.lastSavedIniTime.empty()) {
-        headerMeta += L" · INI Saved";
+        headerMeta += L" · Saved";
     }
-    const float metaRight = (snap_.emergencyActive && emergencyDismissed_)
-        ? std::max(220.0f, rightControlsStart - 134.0f)
-        : std::max(220.0f, rightControlsStart - 8.0f);
-    DrawTextStr(headerMeta, D2D1::RectF(14.0f, 8.0f, metaRight, 44.0f),
+    DrawTextStr(headerMeta, D2D1::RectF(14.0f, 8.0f, std::max(160.0f, metaRight), 44.0f),
                 fmtUiBold_, (snap_.overheatAlert || snap_.emergencyActive) ? brCrimson_ : brText_);
-    if (snap_.emergencyActive && emergencyDismissed_) {
-        drawButton({metaRight + 6.0f, 11.0f, rightControlsStart - 8.0f, 41.0f},
-                   L"! EMERGENCY", true, true, "em_reopen");
-    }
-
-    float mx = rightControlsStart;
-    drawButton({mx, 11.0f, mx + 54.0f, 41.0f}, L"BIOS", snap_.currentMode == FanMode::Bios, false, "mode", 1);
-    drawButton({mx + 58.0f, 11.0f, mx + 126.0f, 41.0f}, L"Smart 1",
-               snap_.currentMode == FanMode::Smart && snap_.smartProfileIndex == 0, false, "smart", 0);
-    drawButton({mx + 130.0f, 11.0f, mx + 198.0f, 41.0f}, L"Smart 2",
-               snap_.currentMode == FanMode::Smart && snap_.smartProfileIndex == 1, false, "smart", 1);
-    drawButton({mx + 202.0f, 11.0f, mx + 268.0f, 41.0f}, L"Manual",
-               snap_.currentMode == FanMode::Manual, false, "mode", 3, 0, "", brYellow_);
-
-    drawButton({W - 432.0f, 11.0f, W - 340.0f, 41.0f},
-               cfg_.autoPowerSwitch ? (snap_.onAcPower ? L"AC Auto" : L"BAT Auto") : L"AC/BAT Off",
-               cfg_.autoPowerSwitch, false, "toggle_autopower", 0, 0, "", brMint_);
-    drawButton({W - 334.0f, 11.0f, W - 290.0f, 41.0f}, cfg_.fahrenheit ? L"°F" : L"°C",
-               cfg_.fahrenheit, false, "toggle_unit");
-    drawButton({W - 284.0f, 11.0f, W - 204.0f, 41.0f}, L"Mini HUD", false, false, "toggle_minihud", 0, 0, "", brYellow_);
-    drawButton({W - 198.0f, 11.0f, W - 122.0f, 41.0f}, L"Classic", false, false, "toggle_classic");
-    drawButton({W - 116.0f, 11.0f, W - 12.0f, 41.0f}, L"Export INI", false, true, "export_ini");
 
     // =========================================================================
     // 2. LEFT TELEMETRY & DUAL-FAN CONTROL DECK (404px)
@@ -850,7 +1001,7 @@ void ModernConsoleWindow::Render() {
                   model_.fanCount >= 2, snap_.manualFansLinked && model_.fanCount >= 2,
                   L"Fan 2 Manual Duty", brYellow_, fan2TrackRect_);
 
-    const int dispMax = cfg_.fahrenheit ? (snap_.maxTempC * 9 / 5 + 32) : snap_.maxTempC;
+    const int dispMax = FromInternalCelsius(snap_.maxTempC, cfg_.fahrenheit);
     const wchar_t* uStr = cfg_.fahrenheit ? L"°F" : L"°C";
 
     // Color-Shifting Spectrum Sensor Heatmap Matrix + Persistent Peak-Hold + Trends + Inline Offsets
@@ -924,7 +1075,7 @@ void ModernConsoleWindow::Render() {
 
         // Live temperature readout
         std::wstring valStr = s.active
-            ? (std::to_wstring(cfg_.fahrenheit ? (s.biasedTempC * 9 / 5 + 32) : s.biasedTempC) + uStr +
+            ? (std::to_wstring(FromInternalCelsius(s.biasedTempC, cfg_.fahrenheit)) + uStr +
                (s.ignored ? L"i" : L""))
             : L"n/a";
         DrawTextStr(valStr, D2D1::RectF(barX1 + 14.0f, sy, barX1 + 60.0f, sy + 20.0f),
@@ -932,7 +1083,7 @@ void ModernConsoleWindow::Render() {
 
         // Persistent session peak-hold numeric readout (↑XX°)
         std::wstring peakStr = (s.active && s.peakTempC > 0)
-            ? (L"↑" + std::to_wstring(cfg_.fahrenheit ? (s.peakTempC * 9 / 5 + 32) : s.peakTempC) + L"°")
+            ? (L"↑" + std::to_wstring(FromInternalCelsius(s.peakTempC, cfg_.fahrenheit)) + L"°")
             : L"—";
         ID2D1SolidColorBrush* peakBr = (s.active && s.peakTempC >= 84) ? brCrimson_ : brMuted_;
         DrawTextStr(peakStr, D2D1::RectF(barX1 + 63.0f, sy, barX1 + 108.0f, sy + 20.0f),
@@ -984,35 +1135,66 @@ void ModernConsoleWindow::Render() {
     const float contentRight = mainX + mainW - 16.0f;
 
     if (activeTab_ == StageTab::Curves) {
-        drawButton({mainX + 14.0f, contentTop, mainX + 122.0f, contentTop + 28.0f},
-                   L"Whisper (" + std::to_wstring(model_.whisperDba) + L" dBA)",
+        const bool compactCurves = (mainW < 760.0f);
+        float cx = mainX + 14.0f;
+        const float pW = compactCurves ? 86.0f : 104.0f;
+        drawButton({cx, contentTop, cx + pW, contentTop + 28.0f},
+                   compactCurves ? L"Whisper" : (L"Whisper (" + std::to_wstring(model_.whisperDba) + L"dB)"),
                    cfg_.thermalProfile == ThermalProfileKind::Whisper, false, "preset_prof", 0);
-        drawButton({mainX + 128.0f, contentTop, mainX + 242.0f, contentTop + 28.0f},
-                   L"Balanced (" + std::to_wstring(model_.balancedDba) + L" dBA)",
+        cx += pW + 5.0f;
+        drawButton({cx, contentTop, cx + pW, contentTop + 28.0f},
+                   compactCurves ? L"Balanced" : (L"Balanced (" + std::to_wstring(model_.balancedDba) + L"dB)"),
                    cfg_.thermalProfile == ThermalProfileKind::Balanced, false, "preset_prof", 1);
-        drawButton({mainX + 248.0f, contentTop, mainX + 354.0f, contentTop + 28.0f},
-                   L"Perf (" + std::to_wstring(model_.perfDba) + L" dBA)",
+        cx += pW + 5.0f;
+        drawButton({cx, contentTop, cx + pW - 8.0f, contentTop + 28.0f},
+                   compactCurves ? L"Perf" : (L"Perf (" + std::to_wstring(model_.perfDba) + L"dB)"),
                    cfg_.thermalProfile == ThermalProfileKind::Performance, false, "preset_prof", 2);
+        cx += pW - 3.0f;
+        drawButton({cx, contentTop, cx + 52.0f, contentTop + 28.0f}, L"Reset", false, false, "reset_preset");
+        cx += 58.0f;
 
         if (model_.independentDualFanControl) {
-            drawButton({mainX + 362.0f, contentTop, mainX + 506.0f, contentTop + 28.0f},
-                       cfg_.dualFanIndependent ? L"Indep. Curves: ON" : L"Indep. Curves: OFF",
+            drawButton({cx, contentTop, cx + 114.0f, contentTop + 28.0f},
+                       cfg_.dualFanIndependent ? L"Dual Indep: ON" : L"Dual Indep: OFF",
                        cfg_.dualFanIndependent, false, "toggle_dual", 0, 0, "", brYellow_);
-            if (cfg_.dualFanIndependent) {
-                drawButton({mainX + 512.0f, contentTop, mainX + 572.0f, contentTop + 28.0f},
-                           L"Fan 1", selectedCurveFan_ == 0, false, "sel_fan", 0, 0, "", brCyan_);
-                drawButton({mainX + 578.0f, contentTop, mainX + 638.0f, contentTop + 28.0f},
-                           L"Fan 2", selectedCurveFan_ == 1, false, "sel_fan", 1, 0, "", brYellow_);
+            cx += 119.0f;
+            if (cfg_.dualFanIndependent && cx + 94.0f <= contentRight) {
+                drawButton({cx, contentTop, cx + 42.0f, contentTop + 28.0f},
+                           L"F1", selectedCurveFan_ == 0, false, "sel_fan", 0, 0, "", brCyan_);
+                cx += 46.0f;
+                drawButton({cx, contentTop, cx + 42.0f, contentTop + 28.0f},
+                           L"F2", selectedCurveFan_ == 1, false, "sel_fan", 1, 0, "", brYellow_);
+                cx += 46.0f;
             }
+        }
+        // Probe sensor source pills right-aligned (never overlapping preceding controls)
+        auto fmtProbe = [](const std::string& src) -> std::wstring {
+            if (src == "cpu") return L"CPU";
+            if (src == "gpu") return L"GPU";
+            return L"MAX";
+        };
+        if (model_.independentDualFanControl && cfg_.dualFanIndependent && contentRight - 146.0f > cx + 4.0f) {
+            drawButton({contentRight - 144.0f, contentTop, contentRight - 74.0f, contentTop + 28.0f},
+                       L"F1:" + fmtProbe(cfg_.fan1SensorSource), false, false, "cycle_probe", 0, 0, "", brCyan_);
+            drawButton({contentRight - 70.0f, contentTop, contentRight, contentTop + 28.0f},
+                       L"F2:" + fmtProbe(cfg_.fan2SensorSource), false, false, "cycle_probe", 1, 0, "", brYellow_);
         } else {
-            DrawTextStr(L"Unified EC Topology (" + ToWide(EcPortToString(model_.ecPortType)) + L")",
-                        D2D1::RectF(mainX + 416.0f, contentTop, contentRight, contentTop + 28.0f),
-                        fmtMonoSmall_, brMuted_, DWRITE_TEXT_ALIGNMENT_TRAILING);
+            const int targetFan = (model_.independentDualFanControl && cfg_.dualFanIndependent) ? selectedCurveFan_ : 0;
+            const std::string& targetSrc = (targetFan == 1) ? cfg_.fan2SensorSource : cfg_.fan1SensorSource;
+            const float probeLeft = std::max(cx + 4.0f, contentRight - 84.0f);
+            if (contentRight - probeLeft >= 56.0f) {
+                const std::wstring lbl = (model_.independentDualFanControl && cfg_.dualFanIndependent)
+                    ? ((targetFan == 1 ? L"F2:" : L"F1:") + fmtProbe(targetSrc))
+                    : (L"Probe:" + fmtProbe(targetSrc));
+                drawButton({probeLeft, contentTop, contentRight, contentTop + 28.0f},
+                           lbl, false, false, "cycle_probe", targetFan, 0, "",
+                           targetFan == 1 ? brYellow_ : brCyan_);
+            }
         }
 
         const float chartX = mainX + 50.0f;
         const float chartY = contentTop + 40.0f;
-        const float chartW = std::max(250.0f, (mainW - 84.0f) * 0.52f);
+        const float chartW = std::max(250.0f, (mainW - 84.0f) * 0.50f);
         const float chartH = std::max(160.0f, stageBottom - chartY - 36.0f);
         chartRect_ = D2D1::RectF(chartX, chartY, chartX + chartW, chartY + chartH);
 
@@ -1031,7 +1213,7 @@ void ModernConsoleWindow::Render() {
         };
 
         for (int t = 40; t <= 95; t += 10) {
-            const float tDisp = static_cast<float>(cfg_.fahrenheit ? (t * 9 / 5 + 32) : t);
+            const float tDisp = static_cast<float>(FromInternalCelsius(t, cfg_.fahrenheit));
             const float gx = mapX(tDisp);
             rt_->DrawLine(D2D1::Point2F(gx, chartY), D2D1::Point2F(gx, chartY + chartH), brGrid_, 1.0f);
             DrawTextStr(std::to_wstring(static_cast<int>(tDisp)) + uStr,
@@ -1131,7 +1313,8 @@ void ModernConsoleWindow::Render() {
                    L"+ Step", false, false, "add_step", selectedCurveFan_);
 
         float ry = chartY + 24.0f;
-        for (int i = 0; i < static_cast<int>(activeCurve.size()) && ry + 26.0f < stageBottom - 10.0f; ++i) {
+        const float safetyTop = stageBottom - 66.0f;
+        for (int i = 0; i < static_cast<int>(activeCurve.size()) && ry + 26.0f < safetyTop - 4.0f; ++i) {
             const auto& pt = activeCurve[static_cast<size_t>(i)];
             char lbl[48];
             std::snprintf(lbl, sizeof(lbl), "%d%s %-5s H+%d/-%d",
@@ -1151,6 +1334,35 @@ void ModernConsoleWindow::Render() {
             drawButton({bx, ry + 1.0f, btnRight, ry + 23.0f}, L"×", false, false, "del_step", selectedCurveFan_, i);
             ry += 28.0f;
         }
+
+        // Compact Safety Limits & AC/BAT Auto-Switch Profile Strip
+        const D2D1_RECT_F safetyBox{tblX, safetyTop, contentRight, stageBottom - 10.0f};
+        FillChamferedPanel(safetyBox, 6.0f, brWell_, brBorder_, nullptr);
+        DrawTextStr(L"SAFETY LIMITS & POWER PROFILES", D2D1::RectF(tblX + 8.0f, safetyTop + 3.0f, contentRight - 8.0f, safetyTop + 19.0f),
+                    fmtMonoSmall_, brMuted_);
+
+        const float srY0 = safetyTop + 22.0f;
+        const float srY1 = srY0 + 22.0f;
+        const float slotW = std::max(72.0f, (contentRight - tblX - 24.0f) / 4.0f);
+        auto drawStepCtrl = [&](float x0, const std::wstring& txt, int axis, ID2D1SolidColorBrush* br) {
+            drawButton({x0, srY0, x0 + 18.0f, srY1}, L"-", false, false, "adj_safety", axis, -1);
+            DrawTextStr(txt, D2D1::RectF(x0 + 19.0f, srY0, x0 + slotW - 19.0f, srY1), fmtMonoSmall_, br, DWRITE_TEXT_ALIGNMENT_CENTER);
+            drawButton({x0 + slotW - 18.0f, srY0, x0 + slotW, srY1}, L"+", false, false, "adj_safety", axis, +1);
+        };
+        drawStepCtrl(tblX + 8.0f, L"Ex:" + std::to_wstring(cfg_.manModeExit) + uStr, 0, brYellow_);
+        drawStepCtrl(tblX + 12.0f + slotW, L"Cr:" + std::to_wstring(cfg_.criticalTempC) + uStr, 1, brCrimson_);
+        drawStepCtrl(tblX + 16.0f + slotW * 2.0f, L"Cy:" + std::to_wstring(cfg_.cycleSeconds) + L"s", 2, brCyan_);
+        const float pwrX = tblX + 20.0f + slotW * 3.0f;
+        const float halfP = std::max(30.0f, (contentRight - pwrX - 10.0f) * 0.5f);
+        auto shortProf = [](ThermalProfileKind p) -> std::wstring {
+            if (p == ThermalProfileKind::Whisper) return L"Whi";
+            if (p == ThermalProfileKind::Performance) return L"Prf";
+            return L"Bal";
+        };
+        drawButton({pwrX, srY0, pwrX + halfP, srY1}, L"AC:" + shortProf(cfg_.acThermalProfile),
+                   cfg_.autoPowerSwitch && snap_.onAcPower, false, "cycle_pwr_prof", 1, 0, "", brMint_);
+        drawButton({pwrX + halfP + 4.0f, srY0, contentRight - 8.0f, srY1}, L"DC:" + shortProf(cfg_.batteryThermalProfile),
+                   cfg_.autoPowerSwitch && !snap_.onAcPower, false, "cycle_pwr_prof", 0, 0, "", brMint_);
     } else if (activeTab_ == StageTab::Catalog) {
         float fx = mainX + 16.0f;
         drawButton({fx, contentTop, fx + 46.0f, contentTop + 26.0f}, L"All", !filterSeries_.has_value(), false, "flt_series", -1);
@@ -1167,10 +1379,12 @@ void ModernConsoleWindow::Render() {
         drawButton({fx, contentTop, fx + 64.0f, contentTop + 26.0f}, L"All CPU", !filterArch_.has_value(), false, "flt_arch", -1);
         fx += 68.0f;
         drawButton({fx, contentTop, fx + 58.0f, contentTop + 26.0f}, L"Intel",
-                   filterArch_.has_value() && *filterArch_ == CpuArchitecture::IntelCoreUltra, false, "flt_arch", 1);
+                   filterArch_.has_value() && (*filterArch_ == CpuArchitecture::IntelCoreUltra || *filterArch_ == CpuArchitecture::IntelCore),
+                   false, "flt_arch", 1);
         fx += 62.0f;
         drawButton({fx, contentTop, fx + 58.0f, contentTop + 26.0f}, L"AMD",
-                   filterArch_.has_value() && *filterArch_ == CpuArchitecture::AmdRyzenAI, false, "flt_arch", 3);
+                   filterArch_.has_value() && (*filterArch_ == CpuArchitecture::AmdRyzenAI || *filterArch_ == CpuArchitecture::AmdRyzen),
+                   false, "flt_arch", 3);
         fx += 62.0f;
         drawButton({fx, contentTop, fx + 100.0f, contentTop + 26.0f}, L"Snapdragon X",
                    filterArch_.has_value() && *filterArch_ == CpuArchitecture::SnapdragonX, false, "flt_arch", 4);
@@ -1201,7 +1415,7 @@ void ModernConsoleWindow::Render() {
         }
     } else if (activeTab_ == StageTab::IniValidator) {
         const float splitX = mainX + (mainW - 32.0f) * 0.46f;
-        DrawTextStr(L"SAFETY & SCHEMA VALIDATION", D2D1::RectF(mainX + 16.0f, contentTop, splitX, contentTop + 22.0f),
+        DrawTextStr(L"SAFETY & SCHEMA VALIDATION", D2D1::RectF(mainX + 16.0f, contentTop, splitX - 10.0f, contentTop + 22.0f),
                     fmtUiBold_, brMuted_);
 
         float vy = contentTop + 28.0f;
@@ -1219,17 +1433,38 @@ void ModernConsoleWindow::Render() {
                 sBr = brYellow_;
                 prefix = L"[WARN] ";
             }
+            const bool fixable = (iss.severity != ValidationSeverity::Info && !iss.code.empty());
+            const float textRight = fixable ? (splitX - 66.0f) : (splitX - 18.0f);
             DrawTextStr(prefix + ToWide(iss.field + ": " + iss.message),
-                        D2D1::RectF(mainX + 24.0f, vy + 2.0f, splitX - 18.0f, vy + 24.0f), fmtUiBold_, sBr);
+                        D2D1::RectF(mainX + 24.0f, vy + 2.0f, textRight, vy + 24.0f), fmtUiBold_, sBr);
             DrawTextStr(ToWide(iss.suggestion),
-                        D2D1::RectF(mainX + 24.0f, vy + 24.0f, splitX - 18.0f, vy + 44.0f), fmtUi_, brMuted_);
+                        D2D1::RectF(mainX + 24.0f, vy + 24.0f, textRight, vy + 44.0f), fmtUi_, brMuted_);
+            if (fixable) {
+                drawButton({splitX - 62.0f, vy + 10.0f, splitX - 18.0f, vy + 38.0f},
+                           L"Fix", false, iss.severity == ValidationSeverity::Error,
+                           "autofix_issue", 0, 0, iss.code, brMint_);
+            }
             vy += 54.0f;
         }
 
-        DrawTextStr(L"TPFANCONTROL.INI PREVIEW", D2D1::RectF(splitX + 8.0f, contentTop, contentRight - 118.0f, contentTop + 22.0f),
+        const bool hasFixableIssues = (validation_.errorCount > 0 || validation_.warningCount > 0);
+        float wbX = contentRight;
+        auto pushWbBtn = [&](float w, const std::wstring& lbl, bool primary, const std::string& act,
+                             int a1 = 0, const std::string& sa = "", ID2D1SolidColorBrush* acc = nullptr) {
+            wbX -= w;
+            drawButton({wbX, contentTop - 2.0f, wbX + w, contentTop + 24.0f}, lbl, false, primary, act, a1, 0, sa, acc);
+            wbX -= 4.0f;
+        };
+        pushWbBtn(64.0f, L"Save As", true, "export_ini");
+        if (hasFixableIssues) {
+            pushWbBtn(56.0f, L"Fix All", false, "autofix_issue", 0, "", brMint_);
+        }
+        pushWbBtn(54.0f, L"Import", false, "import_ini");
+        pushWbBtn(48.0f, L"Copy", false, "copy_ini");
+        pushWbBtn(54.0f, L"Reload", false, "reload_ini");
+        pushWbBtn(46.0f, L"Save", false, "save_ini", 0, "", brMint_);
+        DrawTextStr(L"INI WORKBENCH", D2D1::RectF(splitX + 8.0f, contentTop, std::max(splitX + 40.0f, wbX - 4.0f), contentTop + 22.0f),
                     fmtUiBold_, brMuted_);
-        drawButton({contentRight - 112.0f, contentTop - 2.0f, contentRight, contentTop + 24.0f},
-                   L"Save As .ini", false, true, "export_ini");
 
         D2D1_RECT_F previewBox{splitX + 8.0f, contentTop + 28.0f, contentRight, stageBottom - 12.0f};
         FillChamferedPanel(previewBox, 6.0f, brWell_, brBorder_, nullptr);
@@ -1246,12 +1481,14 @@ void ModernConsoleWindow::Render() {
         }
     } else {
         // =====================================================================
-        // TAB 4: LIVE EC HEX REGISTER INSPECTOR & WORKLOAD SIMULATOR
+        // TAB 4: LIVE EC HEX REGISTER INSPECTOR, HARDWARE BRIDGE, UAC & SERVICE
         // =====================================================================
         const float splitX = mainX + (mainW - 32.0f) * 0.50f;
         const EcMemoryMap memMap = GetMemoryMapForProfile(model_);
+        const int ctrlPort = snap_.activeCtrlPort != 0 ? snap_.activeCtrlPort : memMap.cmdPort;
+        const int dataPort = snap_.activeDataPort != 0 ? snap_.activeDataPort : memMap.dataPort;
 
-        // Left: Live EC Register Map
+        // Left: Live EC Register Map & Driver Health
         DrawTextStr(L"LIVE EC REGISTER MAP & HEALTH", D2D1::RectF(mainX + 16.0f, contentTop, splitX - 8.0f, contentTop + 22.0f),
                     fmtUiBold_, brCyan_);
 
@@ -1259,9 +1496,15 @@ void ModernConsoleWindow::Render() {
         FillChamferedPanel(regBox, 8.0f, brWell_, brBorder_, nullptr);
 
         char hdrBuf[160];
-        std::snprintf(hdrBuf, sizeof(hdrBuf),
-                      "Ports: 0x%04X/0x%04X  |  0x2F(F1)=0x%02X  0x2F(F2)=0x%02X  |  Err=%d",
-                      memMap.cmdPort, memMap.dataPort, snap_.fan1Ctrl, snap_.fan2Ctrl, snap_.readErrorCount);
+        if (ctrlPort != 0 || dataPort != 0) {
+            std::snprintf(hdrBuf, sizeof(hdrBuf),
+                          "Ports: 0x%04X/0x%04X  |  0x2F(F1)=0x%02X  F2=0x%02X  |  Err=%d",
+                          ctrlPort, dataPort, snap_.fan1Ctrl, snap_.fan2Ctrl, snap_.readErrorCount);
+        } else {
+            std::snprintf(hdrBuf, sizeof(hdrBuf),
+                          "Bridge: WMI/ACPI Only  |  0x2F(F1)=0x%02X  F2=0x%02X  |  Err=%d",
+                          snap_.fan1Ctrl, snap_.fan2Ctrl, snap_.readErrorCount);
+        }
         DrawTextStr(ToWide(hdrBuf), D2D1::RectF(mainX + 26.0f, contentTop + 34.0f, splitX - 18.0f, contentTop + 54.0f),
                     fmtMonoSmall_, brYellow_);
 
@@ -1279,7 +1522,7 @@ void ModernConsoleWindow::Render() {
 
         float hy = contentTop + 102.0f;
         for (const auto& s : snap_.sensors) {
-            if (hy + 18.0f > stageBottom - 18.0f) break;
+            if (hy + 18.0f > stageBottom - 56.0f) break;
             char hexLine[96];
             std::snprintf(hexLine, sizeof(hexLine), "0x%02X  %-3s   0x%02X  %3dC  %3dC  %3dC  %+3dC  %s",
                           s.ecAddr, s.name.c_str(), static_cast<unsigned>(s.rawTempC & 0xFF),
@@ -1290,55 +1533,124 @@ void ModernConsoleWindow::Render() {
             hy += 18.5f;
         }
 
-        // Right: Interactive Thermal Workload Simulator & Hardware Stress Controls
-        DrawTextStr(L"THERMAL WORKLOAD SIMULATOR & SAFETY", D2D1::RectF(splitX + 8.0f, contentTop, contentRight, contentTop + 22.0f),
-                    fmtUiBold_, brYellow_);
+        if (hy + 22.0f < stageBottom - 16.0f) {
+            rt_->DrawLine(D2D1::Point2F(mainX + 24.0f, hy + 2.0f), D2D1::Point2F(splitX - 18.0f, hy + 2.0f), brBorder_, 1.0f);
+            const std::wstring hwDetail = ToWide(snap_.lastHardwareDetail.empty()
+                ? ("Transport: " + snap_.transportLabel)
+                : snap_.lastHardwareDetail);
+            DrawTextStr(hwDetail, D2D1::RectF(mainX + 26.0f, hy + 6.0f, splitX - 18.0f, stageBottom - 16.0f),
+                        fmtMonoSmall_, snap_.readErrorCount > 0 ? brCrimson_ : brMuted_);
+        }
 
-        const D2D1_RECT_F simBox{splitX + 8.0f, contentTop + 26.0f, contentRight, stageBottom - 12.0f};
-        FillChamferedPanel(simBox, 8.0f, brWell_, brBorder_, snap_.sandboxActive ? brYellow_ : nullptr);
+        // Right: Real Hardware Bridge, UAC, Windows Service & Optional Dry-Run Test Harness
+        DrawTextStr(L"SYSTEM HARDWARE BRIDGE, UAC & SERVICE CONTROL",
+                    D2D1::RectF(splitX + 8.0f, contentTop, contentRight, contentTop + 22.0f),
+                    fmtUiBold_, brCyan_);
 
+        const float y0 = contentTop + 26.0f;
+        const float boxBot = stageBottom - 12.0f;
+        const D2D1_RECT_F sysBox{splitX + 8.0f, y0, contentRight, boxBot};
+        FillChamferedPanel(sysBox, 8.0f, brWell_, brBorder_, snap_.isElevated ? brMint_ : brYellow_);
+
+        const float bx0 = splitX + 18.0f;
+        const float bx1 = contentRight - 10.0f;
+        const float bwTotal = std::max(240.0f, bx1 - bx0);
+
+        // 1. Elevation & Hardware Bridge Row
+        std::wstring privTxt = std::wstring(snap_.isElevated ? L"PRIV: ADMIN" : L"PRIV: STD USER") +
+                               L" · " + (cfg_.activeMode == 0 ? L"PASSIVE (Active=0)" : L"ACTIVE") +
+                               L" · " + ToWide(snap_.transportLabel);
+        DrawTextStr(privTxt, D2D1::RectF(bx0, y0 + 6.0f, bx1, y0 + 24.0f),
+                    fmtMonoSmall_, snap_.isElevated ? brMint_ : brYellow_);
+
+        const float w3 = (bwTotal - 12.0f) / 3.0f;
+        drawButton({bx0, y0 + 26.0f, bx0 + w3, y0 + 52.0f},
+                   snap_.isElevated ? L"Admin Active" : L"Elevate (UAC)",
+                   snap_.isElevated, !snap_.isElevated, "elevate", 0, 0, "", brMint_);
+        drawButton({bx0 + w3 + 6.0f, y0 + 26.0f, bx0 + w3 * 2.0f + 6.0f, y0 + 52.0f},
+                   L"Re-probe EC", false, false, "reprobe", 0, 0, "", brCyan_);
+        drawButton({bx0 + (w3 + 6.0f) * 2.0f, y0 + 26.0f, bx1, y0 + 52.0f},
+                   L"App Folder", false, false, "open_folder");
+
+        // 2. Windows Service Row
+        std::wstring svcTxt = L"SERVICE (TPFanCtrl3): ";
+        svcTxt += snap_.serviceRunning ? L"RUNNING (Session 0)"
+                                       : (snap_.serviceInstalled ? L"STOPPED" : L"NOT INSTALLED");
+        DrawTextStr(svcTxt, D2D1::RectF(bx0, y0 + 58.0f, bx1, y0 + 76.0f),
+                    fmtMonoSmall_, snap_.serviceRunning ? brMint_ : brMuted_);
+
+        const float w4 = (bwTotal - 18.0f) / 4.0f;
+        drawButton({bx0, y0 + 78.0f, bx0 + w4, y0 + 104.0f},
+                   snap_.serviceInstalled ? L"Update Svc" : L"Install Svc",
+                   snap_.serviceInstalled, false, "svc_cmd", 0, 0, "", brCyan_);
+        drawButton({bx0 + (w4 + 6.0f), y0 + 78.0f, bx0 + w4 * 2.0f + 6.0f, y0 + 104.0f},
+                   L"Start", snap_.serviceRunning, false, "svc_cmd", 1, 0, "", brMint_);
+        drawButton({bx0 + (w4 + 6.0f) * 2.0f, y0 + 78.0f, bx0 + w4 * 3.0f + 12.0f, y0 + 104.0f},
+                   L"Stop", false, false, "svc_cmd", 2, 0, "", brYellow_);
+        drawButton({bx0 + (w4 + 6.0f) * 3.0f, y0 + 78.0f, bx1, y0 + 104.0f},
+                   L"Remove", false, false, "svc_cmd", 3, 0, "", brCrimson_);
+
+        // 3. Runtime EC & OS Integration Row
+        DrawTextStr(L"RUNTIME EC & OS OPTIONS", D2D1::RectF(bx0, y0 + 110.0f, bx1, y0 + 128.0f),
+                    fmtMonoSmall_, brMuted_);
+        static constexpr const wchar_t* kPrioLabels[] = {L"Idle", L"Below", L"Norm", L"Above", L"High", L"Real"};
+        const std::wstring prioLbl = kPrioLabels[std::clamp(cfg_.processPriority, 0, 5)];
+        drawButton({bx0, y0 + 130.0f, bx0 + w4, y0 + 156.0f},
+                   cfg_.useTwr ? L"TWR: ON" : L"TWR: OFF",
+                   cfg_.useTwr, false, "toggle_twr", 0, 0, "", brCyan_);
+        drawButton({bx0 + (w4 + 6.0f), y0 + 130.0f, bx0 + w4 * 2.0f + 6.0f, y0 + 156.0f},
+                   cfg_.stayOnTop ? L"Topmost: ON" : L"Topmost: OFF",
+                   cfg_.stayOnTop, false, "toggle_top", 0, 0, "", brMint_);
+        drawButton({bx0 + (w4 + 6.0f) * 2.0f, y0 + 130.0f, bx0 + w4 * 3.0f + 12.0f, y0 + 156.0f},
+                   !cfg_.noBallons ? L"Alerts: ON" : L"Alerts: OFF",
+                   !cfg_.noBallons, false, "toggle_balloons", 0, 0, "", brYellow_);
+        drawButton({bx0 + (w4 + 6.0f) * 3.0f, y0 + 130.0f, bx1, y0 + 156.0f},
+                   L"Prio:" + prioLbl,
+                   cfg_.processPriority != 2, false, "cycle_prio", 0, 0, "", brCyan_);
+
+        rt_->DrawLine(D2D1::Point2F(bx0, y0 + 163.0f), D2D1::Point2F(bx1, y0 + 163.0f), brBorder_, 1.0f);
+
+        // 4. Compact Optional Curve Test Harness (Dry-Run)
         const bool simEnabled = snap_.sandboxActive || (snap_.activeTransport == TransportTier::VirtualDryRun);
-        const float actW = std::max(84.0f, (contentRight - splitX - 52.0f) / 4.0f);
-        float ax = splitX + 20.0f;
-        drawButton({ax, contentTop + 38.0f, ax + actW + 18.0f, contentTop + 68.0f},
-                   snap_.sandboxActive ? L"Sandbox: ON" : L"Sandbox: OFF",
+        DrawTextStr(L"CURVE TEST HARNESS (OPT. VIRTUAL DRY-RUN)",
+                    D2D1::RectF(bx0, y0 + 168.0f, bx1, y0 + 186.0f),
+                    fmtMonoSmall_, simEnabled ? brYellow_ : brMuted_);
+        drawButton({bx0, y0 + 188.0f, bx0 + w4, y0 + 214.0f},
+                   snap_.sandboxActive ? L"Dry-Run: ON" : L"Dry-Run: OFF",
                    snap_.sandboxActive, false, "toggle_sandbox", 0, 0, "", brYellow_);
-        ax += actW + 24.0f;
-        drawButton({ax, contentTop + 38.0f, ax + actW - 2.0f, contentTop + 68.0f},
+        drawButton({bx0 + (w4 + 6.0f), y0 + 188.0f, bx0 + w4 * 2.0f + 6.0f, y0 + 214.0f},
                    L"EC Error", false, false, "inject_ec_err");
-        ax += actW + 4.0f;
-        drawButton({ax, contentTop + 38.0f, ax + actW + 4.0f, contentTop + 68.0f},
+        drawButton({bx0 + (w4 + 6.0f) * 2.0f, y0 + 188.0f, bx0 + w4 * 3.0f + 12.0f, y0 + 214.0f},
                    snap_.fanHardwareFailure ? L"Stall: ON" : L"Fan Stall", snap_.fanHardwareFailure, false,
                    "sim_fan_stall", 0, 0, "", brCrimson_);
-        ax += actW + 10.0f;
-        drawButton({ax, contentTop + 38.0f, contentRight - 14.0f, contentTop + 68.0f},
+        drawButton({bx0 + (w4 + 6.0f) * 3.0f, y0 + 188.0f, bx1, y0 + 214.0f},
                    L"Reset Peaks", false, false, "reset_peaks");
 
-        DrawSimSlider({splitX + 20.0f, contentTop + 86.0f, contentRight - 16.0f, contentTop + 132.0f},
-                      "slider_sim_cpu", L"Simulated CPU Load", std::to_wstring(snap_.simCpuLoadPct) + L" %",
+        DrawSimSlider({bx0, y0 + 222.0f, bx1, y0 + 260.0f},
+                      "slider_sim_cpu", L"Test CPU Load", std::to_wstring(snap_.simCpuLoadPct) + L" %",
                       snap_.simCpuLoadPct, 0, 100, simEnabled, brCyan_, simCpuTrackRect_);
-        DrawSimSlider({splitX + 20.0f, contentTop + 144.0f, contentRight - 16.0f, contentTop + 190.0f},
-                      "slider_sim_gpu", L"Simulated dGPU Load", std::to_wstring(snap_.simGpuLoadPct) + L" %",
+        DrawSimSlider({bx0, y0 + 264.0f, bx1, y0 + 302.0f},
+                      "slider_sim_gpu", L"Test dGPU Load", std::to_wstring(snap_.simGpuLoadPct) + L" %",
                       snap_.simGpuLoadPct, 0, 100, simEnabled, brYellow_, simGpuTrackRect_);
-        DrawSimSlider({splitX + 20.0f, contentTop + 202.0f, contentRight - 16.0f, contentTop + 248.0f},
-                      "slider_sim_amb", L"Ambient Intake Temp", std::to_wstring(snap_.simAmbientC) + L" °C",
+        DrawSimSlider({bx0, y0 + 306.0f, bx1, y0 + 344.0f},
+                      "slider_sim_amb", L"Test Ambient Intake", std::to_wstring(snap_.simAmbientC) + L" °C",
                       snap_.simAmbientC, 15, 40, simEnabled, brCrimson_, simAmbTrackRect_);
 
-        DrawTextStr(L"QUICK WORKLOAD SCENARIOS", D2D1::RectF(splitX + 20.0f, contentTop + 260.0f, contentRight - 16.0f, contentTop + 280.0f),
-                    fmtUiBold_, brMuted_);
-        const float qW = std::max(84.0f, (contentRight - splitX - 48.0f) / 3.0f);
-        drawButton({splitX + 20.0f, contentTop + 284.0f, splitX + 20.0f + qW, contentTop + 314.0f},
-                   L"Idle (15%)", false, false, "sim_preset", 0);
-        drawButton({splitX + 28.0f + qW, contentTop + 284.0f, splitX + 28.0f + qW * 2.0f, contentTop + 314.0f},
-                   L"Compile (80%)", false, false, "sim_preset", 1);
-        drawButton({splitX + 36.0f + qW * 2.0f, contentTop + 284.0f, contentRight - 14.0f, contentTop + 314.0f},
-                   L"Stress (100%)", false, true, "sim_preset", 2);
-
-        std::wstring simNote = simEnabled
-            ? L"Sandbox active: dragging sliders drives the virtual ThinkPad thermal model immediately so you can verify fan curves, hysteresis, and overheat alerts safely."
-            : L"Hardware EC mode active: click 'Dry-Run Sandbox' above to temporarily pause physical writes (restoring BIOS 0x80) and rehearse curves in software.";
-        DrawTextStr(simNote, D2D1::RectF(splitX + 20.0f, contentTop + 328.0f, contentRight - 16.0f, stageBottom - 20.0f),
-                    fmtUi_, brMuted_);
+        if (boxBot >= y0 + 392.0f) {
+            const float qW = (bwTotal - 12.0f) / 3.0f;
+            drawButton({bx0, y0 + 354.0f, bx0 + qW, y0 + 382.0f},
+                       L"Idle (15%)", false, false, "sim_preset", 0);
+            drawButton({bx0 + qW + 6.0f, y0 + 354.0f, bx0 + qW * 2.0f + 6.0f, y0 + 382.0f},
+                       L"Compile (80%)", false, false, "sim_preset", 1);
+            drawButton({bx0 + (qW + 6.0f) * 2.0f, y0 + 354.0f, bx1, y0 + 382.0f},
+                       L"Stress (100%)", false, false, "sim_preset", 2);
+            if (boxBot >= y0 + 422.0f) {
+                std::wstring harnessNote = simEnabled
+                    ? L"Virtual dry-run active: test curve steps, hysteresis, and safety cutoffs without writing physical EC."
+                    : L"Physical hardware bridge active. Use Re-probe EC after installing PawnIO/driver or elevating via UAC.";
+                DrawTextStr(harnessNote, D2D1::RectF(bx0, y0 + 390.0f, bx1, boxBot - 8.0f), fmtUi_, brMuted_);
+            }
+        }
     }
 
     // =========================================================================
@@ -1351,10 +1663,18 @@ void ModernConsoleWindow::Render() {
     const float spY0 = stageBottom + 36.0f;
     const float spX1 = 276.0f;
     const float spY1 = H - 18.0f;
-    DrawTextStr(L"THERMAL / RPM TRACE (60 SAMPLES)", D2D1::RectF(spX0, stageBottom + 14.0f, spX1, stageBottom + 34.0f),
-                fmtMonoSmall_, brMuted_);
-    rt_->FillRectangle(D2D1::RectF(spX0, spY0, spX1, spY1), brWell_);
-    rt_->DrawRectangle(D2D1::RectF(spX0, spY0, spX1, spY1), brBorder_, 1.0f);
+    sparklineRect_ = D2D1::RectF(spX0, spY0, spX1, spY1);
+    std::wstring spTitle = L"THERMAL / RPM TRACE (60 SAMPLES)";
+    if (hoverSparklineIdx_ >= 0 && static_cast<size_t>(hoverSparklineIdx_) < snap_.tempHistory.size()) {
+        const size_t si = static_cast<size_t>(hoverSparklineIdx_);
+        const int sTemp = FromInternalCelsius(snap_.tempHistory[si], cfg_.fahrenheit);
+        const int sRpm = (si < snap_.fan1RpmHistory.size()) ? snap_.fan1RpmHistory[si] : 0;
+        spTitle = L"#" + std::to_wstring(si + 1) + L" · " + std::to_wstring(sTemp) + uStr + L" · " + std::to_wstring(sRpm) + L" RPM";
+    }
+    DrawTextStr(spTitle, D2D1::RectF(spX0, stageBottom + 14.0f, spX1 + 4.0f, stageBottom + 34.0f),
+                fmtMonoSmall_, (hoverSparklineIdx_ >= 0) ? brCyan_ : brMuted_);
+    rt_->FillRectangle(sparklineRect_, brWell_);
+    rt_->DrawRectangle(sparklineRect_, brBorder_, 1.0f);
 
     if (snap_.tempHistory.size() >= 2) {
         const size_t n = snap_.tempHistory.size();
@@ -1378,6 +1698,10 @@ void ModernConsoleWindow::Render() {
                 const float r2y1 = spY1 - std::clamp(static_cast<float>(snap_.fan2RpmHistory[i]) / denom2, 0.0f, 1.0f) * (spY1 - spY0 - 8.0f) - 4.0f;
                 rt_->DrawLine(D2D1::Point2F(x0, r2y0), D2D1::Point2F(x1, r2y1), brYellow_, 1.3f);
             }
+        }
+        if (hoverSparklineIdx_ >= 0 && static_cast<size_t>(hoverSparklineIdx_) < n) {
+            const float hx = spX0 + (static_cast<float>(hoverSparklineIdx_) / 59.0f) * (spX1 - spX0);
+            rt_->DrawLine(D2D1::Point2F(hx, spY0), D2D1::Point2F(hx, spY1), brCyan_, 1.0f);
         }
     }
 
@@ -1471,31 +1795,16 @@ void ModernConsoleWindow::RenderEmergencyProtocolOverlay(float W, float H) {
 
     FillChamferedPanel(emRect, 14.0f, brSurface_, nullptr, nullptr);
 
-    if (d2dFactory_) {
-        ID2D1PathGeometry* geo = nullptr;
-        if (SUCCEEDED(d2dFactory_->CreatePathGeometry(&geo))) {
-            ID2D1GeometrySink* sink = nullptr;
-            if (SUCCEEDED(geo->Open(&sink))) {
-                const float c = 14.0f;
-                sink->BeginFigure(D2D1::Point2F(emRect.left + c, emRect.top), D2D1_FIGURE_BEGIN_HOLLOW);
-                sink->AddLine(D2D1::Point2F(emRect.right, emRect.top));
-                sink->AddLine(D2D1::Point2F(emRect.right, emRect.bottom - c));
-                sink->AddLine(D2D1::Point2F(emRect.right - c, emRect.bottom));
-                sink->AddLine(D2D1::Point2F(emRect.left, emRect.bottom));
-                sink->AddLine(D2D1::Point2F(emRect.left, emRect.top + c));
-                sink->EndFigure(D2D1_FIGURE_END_CLOSED);
-                sink->Close();
-                sink->Release();
-            }
-            brCrimsonGlow_->SetOpacity(0.18f + 0.36f * flicker);
-            rt_->DrawGeometry(geo, brCrimsonGlow_, 10.0f);
-            rt_->DrawGeometry(geo, brCrimsonGlow_, 5.0f);
-            brCrimson_->SetOpacity(0.55f + 0.45f * flicker);
-            rt_->DrawGeometry(geo, brCrimson_, 1.8f);
-            brCrimson_->SetOpacity(1.0f);
-            brCrimsonGlow_->SetOpacity(0.24f);
-            geo->Release();
-        }
+    if (ID2D1PathGeometry* geo = GetOrCreateChamferGeo(boxW, boxH, 14.0f)) {
+        rt_->SetTransform(D2D1::Matrix3x2F::Translation(emRect.left, emRect.top));
+        brCrimsonGlow_->SetOpacity(0.18f + 0.36f * flicker);
+        rt_->DrawGeometry(geo, brCrimsonGlow_, 10.0f);
+        rt_->DrawGeometry(geo, brCrimsonGlow_, 5.0f);
+        brCrimson_->SetOpacity(0.55f + 0.45f * flicker);
+        rt_->DrawGeometry(geo, brCrimson_, 1.8f);
+        brCrimson_->SetOpacity(1.0f);
+        brCrimsonGlow_->SetOpacity(0.24f);
+        rt_->SetTransform(D2D1::Matrix3x2F::Identity());
     }
 
     // Top hazard bar
@@ -1521,7 +1830,7 @@ void ModernConsoleWindow::RenderEmergencyProtocolOverlay(float W, float H) {
     DrawTextStr(reasonW, D2D1::RectF(x0 + 20.0f, y0 + 44.0f, x0 + boxW - 20.0f, y0 + 66.0f),
                 fmtUiBold_, brYellow_);
 
-    const int dispMax = cfg_.fahrenheit ? (snap_.maxTempC * 9 / 5 + 32) : snap_.maxTempC;
+    const int dispMax = FromInternalCelsius(snap_.maxTempC, cfg_.fahrenheit);
     const wchar_t* uStr = cfg_.fahrenheit ? L"°F" : L"°C";
     wchar_t statBuf[160]{};
     swprintf_s(statBuf, L"PEAK: %d%ls   ·   FAN 1: %d RPM (0x%02X)   ·   FAN 2: %d RPM (0x%02X)   ·   EC ERR: %d",
@@ -1626,8 +1935,8 @@ void ModernConsoleWindow::UpdateCurveNodeFromPoint(float x, float y) {
         ? (snap_.smartProfileIndex == 0 ? cfg_.fan2SmartLevels1 : cfg_.fan2SmartLevels2)
         : (snap_.smartProfileIndex == 0 ? cfg_.smartLevels1 : cfg_.smartLevels2);
     if (dragNodeIdx_ < static_cast<int>(c.size())) {
-        int loTemp = cfg_.fahrenheit ? 95 : 35;
-        int hiTemp = cfg_.fahrenheit ? 210 : 99;
+        int loTemp = static_cast<int>(minT);
+        int hiTemp = static_cast<int>(maxT);
         if (dragNodeIdx_ > 0) loTemp = std::max(loTemp, c[static_cast<size_t>(dragNodeIdx_ - 1)].tempC + 1);
         if (dragNodeIdx_ + 1 < static_cast<int>(c.size())) hiTemp = std::min(hiTemp, c[static_cast<size_t>(dragNodeIdx_ + 1)].tempC - 1);
         SmartLevelPoint pt = c[static_cast<size_t>(dragNodeIdx_)];
@@ -1637,7 +1946,166 @@ void ModernConsoleWindow::UpdateCurveNodeFromPoint(float x, float y) {
     }
 }
 
+void ModernConsoleWindow::TriggerHitAction(const HitRect& h) {
+    if (h.action == "mode" && callbacks_.onSetMode) {
+        callbacks_.onSetMode(static_cast<FanMode>(h.arg1));
+    } else if (h.action == "smart" && callbacks_.onSetSmartProfile) {
+        callbacks_.onSetSmartProfile(h.arg1);
+    } else if (h.action == "toggle_autopower" && callbacks_.onSetAutoPowerSwitch) {
+        callbacks_.onSetAutoPowerSwitch(!cfg_.autoPowerSwitch);
+    } else if (h.action == "toggle_unit" && callbacks_.onSetFahrenheit) {
+        callbacks_.onSetFahrenheit(!cfg_.fahrenheit);
+    } else if (h.action == "toggle_minihud" && callbacks_.onToggleMiniHud) {
+        callbacks_.onToggleMiniHud();
+    } else if (h.action == "toggle_classic" && callbacks_.onToggleUiStyle) {
+        callbacks_.onToggleUiStyle();
+    } else if (h.action == "export_ini" && callbacks_.onExportIni) {
+        callbacks_.onExportIni();
+    } else if (h.action == "save_ini" && callbacks_.onSaveIniToDisk) {
+        ShowToast(callbacks_.onSaveIniToDisk() ? L"Saved TPFanControl.ini" : L"Save INI failed");
+    } else if (h.action == "reload_ini" && callbacks_.onReloadIniFromDisk) {
+        ShowToast(callbacks_.onReloadIniFromDisk() ? L"Reloaded INI from disk" : L"INI reload failed");
+    } else if (h.action == "copy_ini" && callbacks_.onCopyIniToClipboard) {
+        ShowToast(callbacks_.onCopyIniToClipboard() ? L"INI copied to clipboard" : L"Clipboard copy failed");
+    } else if (h.action == "import_ini" && callbacks_.onImportIniFromClipboard) {
+        const std::string status = callbacks_.onImportIniFromClipboard();
+        ShowToast(status.empty() ? L"Clipboard has no valid INI" : ToWide(status));
+    } else if (h.action == "autofix_issue" && callbacks_.onAutoFixIniIssue) {
+        ShowToast(callbacks_.onAutoFixIniIssue(h.strArg)
+                      ? (h.strArg.empty() ? L"Auto-fixed INI issues" : L"Applied issue fix")
+                      : L"No auto-fix needed");
+    } else if (h.action == "reset_preset" && callbacks_.onResetPresetDefaults) {
+        callbacks_.onResetPresetDefaults();
+        ShowToast(L"Reset preset defaults");
+    } else if (h.action == "cycle_probe" && callbacks_.onSetFanSensorSource) {
+        const std::string& cur = (h.arg1 == 1) ? cfg_.fan2SensorSource : cfg_.fan1SensorSource;
+        std::string next = "max";
+        if (cur == "max") next = "cpu";
+        else if (cur == "cpu") next = "gpu";
+        else next = "max";
+        callbacks_.onSetFanSensorSource(h.arg1, next);
+    } else if (h.action == "adj_safety" && callbacks_.onAdjustSafetyLimits) {
+        callbacks_.onAdjustSafetyLimits(
+            h.arg1 == 0 ? h.arg2 : 0,
+            h.arg1 == 1 ? h.arg2 : 0,
+            h.arg1 == 2 ? h.arg2 : 0);
+    } else if (h.action == "cycle_pwr_prof" && callbacks_.onCycleAutoPowerProfile) {
+        callbacks_.onCycleAutoPowerProfile(h.arg1 != 0);
+    } else if (h.action == "toggle_link" && callbacks_.onSetManualFansLinked) {
+        callbacks_.onSetManualFansLinked(!snap_.manualFansLinked);
+    } else if (h.action == "show_all" && callbacks_.onSetShowAll) {
+        callbacks_.onSetShowAll(h.arg1 != 0);
+    } else if (h.action == "reset_peaks" && callbacks_.onResetPeaks) {
+        callbacks_.onResetPeaks();
+    } else if (h.action == "toggle_ignore" && callbacks_.onToggleIgnoreSensor) {
+        callbacks_.onToggleIgnoreSensor(h.strArg);
+    } else if (h.action == "adj_offs" && callbacks_.onAdjustSensorOffset) {
+        callbacks_.onAdjustSensorOffset(h.arg1, h.arg2);
+    } else if (h.action == "toggle_log2file" && callbacks_.onSetLog2File) {
+        callbacks_.onSetLog2File(!cfg_.log2File);
+    } else if (h.action == "toggle_log2csv" && callbacks_.onSetLog2Csv) {
+        callbacks_.onSetLog2Csv(!cfg_.log2Csv);
+    } else if (h.action == "toggle_sandbox" && callbacks_.onToggleDryRunSandbox) {
+        callbacks_.onToggleDryRunSandbox(!snap_.sandboxActive);
+    } else if (h.action == "inject_ec_err" && callbacks_.onInjectEcReadError) {
+        callbacks_.onInjectEcReadError();
+    } else if (h.action == "sim_fan_stall" && callbacks_.onToggleSimFanStall) {
+        callbacks_.onToggleSimFanStall();
+    } else if (h.action == "em_bios" && callbacks_.onSetMode) {
+        callbacks_.onSetMode(FanMode::Bios);
+        emergencyDismissed_ = true;
+    } else if (h.action == "em_ack") {
+        emergencyDismissed_ = true;
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    } else if (h.action == "em_reopen") {
+        emergencyDismissed_ = false;
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    } else if (h.action == "sim_preset" && callbacks_.onSetSandboxWorkload) {
+        if (!snap_.sandboxActive && callbacks_.onToggleDryRunSandbox &&
+            snap_.activeTransport != TransportTier::VirtualDryRun) {
+            callbacks_.onToggleDryRunSandbox(true);
+        }
+        if (h.arg1 == 0) callbacks_.onSetSandboxWorkload(15, 5, 22);
+        else if (h.arg1 == 1) callbacks_.onSetSandboxWorkload(80, 35, 25);
+        else callbacks_.onSetSandboxWorkload(100, 95, 31);
+    } else if (h.action == "tab") {
+        activeTab_ = static_cast<StageTab>(h.arg1);
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    } else if (h.action == "preset_prof" && callbacks_.onApplyModelPreset) {
+        callbacks_.onApplyModelPreset(model_.id, static_cast<ThermalProfileKind>(h.arg1));
+    } else if (h.action == "toggle_dual" && callbacks_.onToggleDualFanIndependent) {
+        callbacks_.onToggleDualFanIndependent(!cfg_.dualFanIndependent);
+    } else if (h.action == "sel_fan") {
+        selectedCurveFan_ = h.arg1;
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    } else if (h.action == "add_step" && callbacks_.onAddCurvePoint) {
+        callbacks_.onAddCurvePoint(h.arg1);
+    } else if (h.action == "del_step" && callbacks_.onRemoveCurvePoint) {
+        callbacks_.onRemoveCurvePoint(h.arg1, h.arg2);
+    } else if ((h.action == "pt_temp" || h.action == "pt_lvl" || h.action == "pt_hup" || h.action == "pt_hdn") &&
+               callbacks_.onEditCurvePoint) {
+        const auto& c = (h.arg1 == 1 && cfg_.dualFanIndependent)
+            ? (snap_.smartProfileIndex == 0 ? cfg_.fan2SmartLevels1 : cfg_.fan2SmartLevels2)
+            : (snap_.smartProfileIndex == 0 ? cfg_.smartLevels1 : cfg_.smartLevels2);
+        int idx = h.arg2;
+        int delta = 0;
+        if (h.action == "pt_temp" || h.action == "pt_lvl") {
+            idx = h.arg2 / 2;
+            delta = ((h.arg2 % 2) == 1) ? 1 : -1;
+        }
+        if (idx >= 0 && idx < static_cast<int>(c.size())) {
+            SmartLevelPoint pt = c[static_cast<size_t>(idx)];
+            if (h.action == "pt_temp") {
+                const int minT = cfg_.fahrenheit ? 85 : 30;
+                const int maxT = cfg_.fahrenheit ? 220 : 105;
+                pt.tempC = std::clamp(pt.tempC + delta, minT, maxT);
+            }
+            else if (h.action == "pt_lvl") pt.fanLevel = StepDiscreteFanStop(pt.fanLevel, delta);
+            else if (h.action == "pt_hup") pt.hystUp = (pt.hystUp + 1) % 6;
+            else if (h.action == "pt_hdn") pt.hystDown = (pt.hystDown + 1) % 6;
+            callbacks_.onEditCurvePoint(h.arg1, idx, pt);
+        }
+    } else if (h.action == "flt_series") {
+        filterSeries_ = (h.arg1 < 0) ? std::nullopt : std::optional<ThinkPadSeries>(static_cast<ThinkPadSeries>(h.arg1));
+        catalogScroll_ = 0;
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    } else if (h.action == "flt_arch") {
+        filterArch_ = (h.arg1 < 0) ? std::nullopt : std::optional<CpuArchitecture>(static_cast<CpuArchitecture>(h.arg1));
+        catalogScroll_ = 0;
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    } else if (h.action == "apply_model" && callbacks_.onApplyModelPreset) {
+        callbacks_.onApplyModelPreset(h.strArg, cfg_.thermalProfile);
+        ShowToast(L"Applied model profile");
+    } else if (h.action == "elevate" && callbacks_.onRestartElevated) {
+        if (!snap_.isElevated) {
+            callbacks_.onRestartElevated();
+        } else {
+            ShowToast(L"Already running elevated");
+        }
+    } else if (h.action == "reprobe" && callbacks_.onReprobeTransports) {
+        callbacks_.onReprobeTransports();
+        ShowToast(L"Re-probed hardware bridge");
+    } else if (h.action == "open_folder" && callbacks_.onOpenAppFolder) {
+        callbacks_.onOpenAppFolder();
+    } else if (h.action == "svc_cmd" && callbacks_.onManageService) {
+        callbacks_.onManageService(h.arg1);
+    } else if (h.action == "toggle_twr" && callbacks_.onSetUseTwr) {
+        callbacks_.onSetUseTwr(!cfg_.useTwr);
+        ShowToast(!cfg_.useTwr ? L"UseTWR enabled" : L"UseTWR disabled");
+    } else if (h.action == "toggle_top" && callbacks_.onSetStayOnTop) {
+        callbacks_.onSetStayOnTop(!cfg_.stayOnTop);
+        ShowToast(!cfg_.stayOnTop ? L"Always on Top ON" : L"Always on Top OFF");
+    } else if (h.action == "toggle_balloons" && callbacks_.onSetNoBallons) {
+        callbacks_.onSetNoBallons(!cfg_.noBallons);
+        ShowToast(cfg_.noBallons ? L"Tray alerts enabled" : L"Tray alerts muted");
+    } else if (h.action == "cycle_prio" && callbacks_.onSetProcessPriority) {
+        const int nextPrio = (cfg_.processPriority + 1) % 6;
+        callbacks_.onSetProcessPriority(nextPrio);
+    }
+}
+
 void ModernConsoleWindow::OnPointerDown(float x, float y) {
+    keyboardFocusVisible_ = false;
     const bool modalOpen = IsEmergencyModalOpen();
     if (!modalOpen && activeTab_ == StageTab::Curves) {
         for (size_t i = 0; i < curveNodes_.size(); ++i) {
@@ -1691,105 +2159,7 @@ void ModernConsoleWindow::OnPointerDown(float x, float y) {
                 UpdateSimSliderFromPoint(DragTarget::SimAmbSlider, x);
                 return;
             }
-            if (h.action == "mode" && callbacks_.onSetMode) {
-                callbacks_.onSetMode(static_cast<FanMode>(h.arg1));
-            } else if (h.action == "smart" && callbacks_.onSetSmartProfile) {
-                callbacks_.onSetSmartProfile(h.arg1);
-            } else if (h.action == "toggle_autopower" && callbacks_.onSetAutoPowerSwitch) {
-                callbacks_.onSetAutoPowerSwitch(!cfg_.autoPowerSwitch);
-            } else if (h.action == "toggle_unit" && callbacks_.onSetFahrenheit) {
-                callbacks_.onSetFahrenheit(!cfg_.fahrenheit);
-            } else if (h.action == "toggle_minihud" && callbacks_.onToggleMiniHud) {
-                callbacks_.onToggleMiniHud();
-            } else if (h.action == "toggle_classic" && callbacks_.onToggleUiStyle) {
-                callbacks_.onToggleUiStyle();
-            } else if (h.action == "export_ini" && callbacks_.onExportIni) {
-                callbacks_.onExportIni();
-            } else if (h.action == "toggle_link" && callbacks_.onSetManualFansLinked) {
-                callbacks_.onSetManualFansLinked(!snap_.manualFansLinked);
-            } else if (h.action == "show_all" && callbacks_.onSetShowAll) {
-                callbacks_.onSetShowAll(h.arg1 != 0);
-            } else if (h.action == "reset_peaks" && callbacks_.onResetPeaks) {
-                callbacks_.onResetPeaks();
-            } else if (h.action == "toggle_ignore" && callbacks_.onToggleIgnoreSensor) {
-                callbacks_.onToggleIgnoreSensor(h.strArg);
-            } else if (h.action == "adj_offs" && callbacks_.onAdjustSensorOffset) {
-                callbacks_.onAdjustSensorOffset(h.arg1, h.arg2);
-            } else if (h.action == "toggle_log2file" && callbacks_.onSetLog2File) {
-                callbacks_.onSetLog2File(!cfg_.log2File);
-            } else if (h.action == "toggle_log2csv" && callbacks_.onSetLog2Csv) {
-                callbacks_.onSetLog2Csv(!cfg_.log2Csv);
-            } else if (h.action == "toggle_sandbox" && callbacks_.onToggleDryRunSandbox) {
-                callbacks_.onToggleDryRunSandbox(!snap_.sandboxActive);
-            } else if (h.action == "inject_ec_err" && callbacks_.onInjectEcReadError) {
-                callbacks_.onInjectEcReadError();
-            } else if (h.action == "sim_fan_stall" && callbacks_.onToggleSimFanStall) {
-                callbacks_.onToggleSimFanStall();
-            } else if (h.action == "em_bios" && callbacks_.onSetMode) {
-                callbacks_.onSetMode(FanMode::Bios);
-                emergencyDismissed_ = true;
-            } else if (h.action == "em_ack") {
-                emergencyDismissed_ = true;
-                InvalidateRect(hwnd_, nullptr, FALSE);
-            } else if (h.action == "em_reopen") {
-                emergencyDismissed_ = false;
-                InvalidateRect(hwnd_, nullptr, FALSE);
-            } else if (h.action == "sim_preset" && callbacks_.onSetSandboxWorkload) {
-                if (!snap_.sandboxActive && callbacks_.onToggleDryRunSandbox &&
-                    snap_.activeTransport != TransportTier::VirtualDryRun) {
-                    callbacks_.onToggleDryRunSandbox(true);
-                }
-                if (h.arg1 == 0) callbacks_.onSetSandboxWorkload(15, 5, 22);
-                else if (h.arg1 == 1) callbacks_.onSetSandboxWorkload(80, 35, 25);
-                else callbacks_.onSetSandboxWorkload(100, 95, 31);
-            } else if (h.action == "tab") {
-                activeTab_ = static_cast<StageTab>(h.arg1);
-                InvalidateRect(hwnd_, nullptr, FALSE);
-            } else if (h.action == "preset_prof" && callbacks_.onApplyModelPreset) {
-                callbacks_.onApplyModelPreset(model_.id, static_cast<ThermalProfileKind>(h.arg1));
-            } else if (h.action == "toggle_dual" && callbacks_.onToggleDualFanIndependent) {
-                callbacks_.onToggleDualFanIndependent(!cfg_.dualFanIndependent);
-            } else if (h.action == "sel_fan") {
-                selectedCurveFan_ = h.arg1;
-                InvalidateRect(hwnd_, nullptr, FALSE);
-            } else if (h.action == "add_step" && callbacks_.onAddCurvePoint) {
-                callbacks_.onAddCurvePoint(h.arg1);
-            } else if (h.action == "del_step" && callbacks_.onRemoveCurvePoint) {
-                callbacks_.onRemoveCurvePoint(h.arg1, h.arg2);
-            } else if ((h.action == "pt_temp" || h.action == "pt_lvl" || h.action == "pt_hup" || h.action == "pt_hdn") &&
-                       callbacks_.onEditCurvePoint) {
-                const auto& c = (h.arg1 == 1 && cfg_.dualFanIndependent)
-                    ? (snap_.smartProfileIndex == 0 ? cfg_.fan2SmartLevels1 : cfg_.fan2SmartLevels2)
-                    : (snap_.smartProfileIndex == 0 ? cfg_.smartLevels1 : cfg_.smartLevels2);
-                int idx = h.arg2;
-                int delta = 0;
-                if (h.action == "pt_temp" || h.action == "pt_lvl") {
-                    idx = h.arg2 / 2;
-                    delta = ((h.arg2 % 2) == 1) ? 1 : -1;
-                }
-                if (idx >= 0 && idx < static_cast<int>(c.size())) {
-                    SmartLevelPoint pt = c[static_cast<size_t>(idx)];
-                    if (h.action == "pt_temp") {
-                        const int minT = cfg_.fahrenheit ? 85 : 30;
-                        const int maxT = cfg_.fahrenheit ? 220 : 105;
-                        pt.tempC = std::clamp(pt.tempC + delta, minT, maxT);
-                    }
-                    else if (h.action == "pt_lvl") pt.fanLevel = StepDiscreteFanStop(pt.fanLevel, delta);
-                    else if (h.action == "pt_hup") pt.hystUp = (pt.hystUp + 1) % 6;
-                    else if (h.action == "pt_hdn") pt.hystDown = (pt.hystDown + 1) % 6;
-                    callbacks_.onEditCurvePoint(h.arg1, idx, pt);
-                }
-            } else if (h.action == "flt_series") {
-                filterSeries_ = (h.arg1 < 0) ? std::nullopt : std::optional<ThinkPadSeries>(static_cast<ThinkPadSeries>(h.arg1));
-                catalogScroll_ = 0;
-                InvalidateRect(hwnd_, nullptr, FALSE);
-            } else if (h.action == "flt_arch") {
-                filterArch_ = (h.arg1 < 0) ? std::nullopt : std::optional<CpuArchitecture>(static_cast<CpuArchitecture>(h.arg1));
-                catalogScroll_ = 0;
-                InvalidateRect(hwnd_, nullptr, FALSE);
-            } else if (h.action == "apply_model" && callbacks_.onApplyModelPreset) {
-                callbacks_.onApplyModelPreset(h.strArg, cfg_.thermalProfile);
-            }
+            TriggerHitAction(h);
             break;
         }
     }
@@ -1816,6 +2186,17 @@ void ModernConsoleWindow::OnPointerMove(float x, float y) {
     }
 
     const bool modalOpen = IsEmergencyModalOpen();
+    int nextSparkHover = -1;
+    if (!modalOpen && !snap_.tempHistory.empty() &&
+        x >= sparklineRect_.left && x <= sparklineRect_.right &&
+        y >= sparklineRect_.top && y <= sparklineRect_.bottom) {
+        const float norm = std::clamp((x - sparklineRect_.left) / std::max(1.0f, sparklineRect_.right - sparklineRect_.left), 0.0f, 1.0f);
+        const int idx = static_cast<int>(std::round(norm * 59.0f));
+        if (idx >= 0 && static_cast<size_t>(idx) < snap_.tempHistory.size()) {
+            nextSparkHover = idx;
+        }
+    }
+
     int nextNodeHover = -1;
     if (!modalOpen && activeTab_ == StageTab::Curves) {
         for (size_t i = 0; i < curveNodes_.size(); ++i) {
@@ -1843,9 +2224,10 @@ void ModernConsoleWindow::OnPointerMove(float x, float y) {
         }
     }
 
-    if (nextNodeHover != hoverNodeIdx_ || nextHitHover != hoverHitIdx_) {
+    if (nextNodeHover != hoverNodeIdx_ || nextHitHover != hoverHitIdx_ || nextSparkHover != hoverSparklineIdx_) {
         hoverNodeIdx_ = nextNodeHover;
         hoverHitIdx_ = nextHitHover;
+        hoverSparklineIdx_ = nextSparkHover;
         InvalidateRect(hwnd_, nullptr, FALSE);
     }
 }
@@ -1877,13 +2259,110 @@ void ModernConsoleWindow::OnKeyDown(WPARAM vk) {
         InvalidateRect(hwnd_, nullptr, FALSE);
         return;
     }
+    const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+    const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+
+    if (ctrl && vk == 'S' && callbacks_.onSaveIniToDisk) {
+        ShowToast(callbacks_.onSaveIniToDisk() ? L"Saved TPFanControl.ini" : L"Save INI failed");
+        return;
+    }
+    if (vk == VK_F5 && callbacks_.onReloadIniFromDisk) {
+        ShowToast(callbacks_.onReloadIniFromDisk() ? L"Reloaded INI from disk" : L"INI reload failed");
+        return;
+    }
+    if (ctrl && vk == 'C' && callbacks_.onCopyIniToClipboard) {
+        ShowToast(callbacks_.onCopyIniToClipboard() ? L"INI copied to clipboard" : L"Clipboard copy failed");
+        return;
+    }
+    if (ctrl && vk == 'V' && callbacks_.onImportIniFromClipboard) {
+        const std::string st = callbacks_.onImportIniFromClipboard();
+        ShowToast(st.empty() ? L"Clipboard has no valid INI" : ToWide(st));
+        return;
+    }
+
+    if (vk == VK_TAB && !hitRects_.empty()) {
+        const bool modalOpen = IsEmergencyModalOpen();
+        std::vector<size_t> focusable;
+        focusable.reserve(hitRects_.size());
+        for (size_t i = 0; i < hitRects_.size(); ++i) {
+            if (modalOpen && hitRects_[i].action != "em_bios" && hitRects_[i].action != "em_ack") continue;
+            focusable.push_back(i);
+        }
+        if (!focusable.empty()) {
+            size_t curPos = 0;
+            bool found = false;
+            for (size_t k = 0; k < focusable.size(); ++k) {
+                if (MatchesFocusTarget(hitRects_[focusable[k]])) {
+                    curPos = k;
+                    found = true;
+                    break;
+                }
+            }
+            size_t nextPos = 0;
+            if (!found) {
+                nextPos = shift ? (focusable.size() - 1) : 0;
+            } else {
+                nextPos = shift
+                    ? ((curPos == 0) ? (focusable.size() - 1) : (curPos - 1))
+                    : ((curPos + 1) % focusable.size());
+            }
+            const auto& tgt = hitRects_[focusable[nextPos]];
+            keyboardFocusVisible_ = true;
+            focusAction_ = tgt.action;
+            focusArg1_ = tgt.arg1;
+            focusArg2_ = tgt.arg2;
+            focusStrArg_ = tgt.strArg;
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+        return;
+    }
+
+    if ((vk == VK_RETURN || vk == VK_SPACE) && keyboardFocusVisible_) {
+        for (const auto& h : hitRects_) {
+            if (MatchesFocusTarget(h)) {
+                TriggerHitAction(h);
+                break;
+            }
+        }
+        return;
+    }
+
+    if ((vk == VK_LEFT || vk == VK_RIGHT || vk == VK_UP || vk == VK_DOWN) && keyboardFocusVisible_) {
+        const int delta = (vk == VK_RIGHT || vk == VK_UP) ? 1 : -1;
+        if ((focusAction_ == "slider_fan1" || focusAction_ == "slider_fan2") && callbacks_.onSetFanManualLevel) {
+            const int fanIdx = (focusAction_ == "slider_fan2") ? 1 : 0;
+            const int curLvl = (fanIdx == 0) ? snap_.manualSpeedFan1
+                                             : (snap_.manualFansLinked ? snap_.manualSpeedFan1 : snap_.manualSpeedFan2);
+            callbacks_.onSetFanManualLevel(fanIdx, StepDiscreteFanStop(curLvl, delta));
+            return;
+        }
+        if ((focusAction_ == "slider_sim_cpu" || focusAction_ == "slider_sim_gpu" || focusAction_ == "slider_sim_amb") &&
+            callbacks_.onSetSandboxWorkload) {
+            int cpu = snap_.simCpuLoadPct;
+            int gpu = snap_.simGpuLoadPct;
+            int amb = snap_.simAmbientC;
+            if (focusAction_ == "slider_sim_cpu") cpu = std::clamp(cpu + delta * 5, 0, 100);
+            else if (focusAction_ == "slider_sim_gpu") gpu = std::clamp(gpu + delta * 5, 0, 100);
+            else amb = std::clamp(amb + delta, 15, 40);
+            callbacks_.onSetSandboxWorkload(cpu, gpu, amb);
+            return;
+        }
+        if (focusAction_ == "tab") {
+            const int nextTab = (static_cast<int>(activeTab_) + (delta > 0 ? 1 : 3)) % 4;
+            activeTab_ = static_cast<StageTab>(nextTab);
+            focusArg1_ = nextTab;
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
+    }
+
     if (vk == '1') { activeTab_ = StageTab::Curves; InvalidateRect(hwnd_, nullptr, FALSE); }
     else if (vk == '2') { activeTab_ = StageTab::Catalog; InvalidateRect(hwnd_, nullptr, FALSE); }
     else if (vk == '3') { activeTab_ = StageTab::IniValidator; InvalidateRect(hwnd_, nullptr, FALSE); }
     else if (vk == '4') { activeTab_ = StageTab::EcDiagnostics; InvalidateRect(hwnd_, nullptr, FALSE); }
     else if (vk == 'M' && callbacks_.onToggleMiniHud) { callbacks_.onToggleMiniHud(); }
     else if (vk == 'U' && callbacks_.onSetFahrenheit) { callbacks_.onSetFahrenheit(!cfg_.fahrenheit); }
-    else if (vk == 'C' && callbacks_.onToggleUiStyle) { callbacks_.onToggleUiStyle(); }
+    else if (!ctrl && vk == 'C' && callbacks_.onToggleUiStyle) { callbacks_.onToggleUiStyle(); }
 }
 
 LRESULT CALLBACK ModernConsoleWindow::WndProcStatic(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -1901,7 +2380,8 @@ LRESULT CALLBACK ModernConsoleWindow::WndProcStatic(HWND hwnd, UINT msg, WPARAM 
 }
 
 LRESULT ModernConsoleWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
-    const float dpiScale = 96.0f / static_cast<float>(std::max<UINT>(96, GetDpiForWindow(hwnd_)));
+    const UINT winDpi = hwnd_ ? std::max<UINT>(96, GetDpiForWindow(hwnd_)) : 96;
+    const float dpiScale = 96.0f / static_cast<float>(winDpi);
     switch (msg) {
         case WM_TIMER:
             if (wp == kAnimTimerId && IsWindowVisible(hwnd_)) {
@@ -1919,15 +2399,11 @@ LRESULT ModernConsoleWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         case WM_SIZE:
             if (wp == SIZE_MINIMIZED) {
                 isMinimized_ = true;
-                if (animRunning_) {
-                    KillTimer(hwnd_, kAnimTimerId);
-                    animRunning_ = false;
-                }
+                StopAnimTimer();
             } else {
                 isMinimized_ = false;
-                if (IsWindowVisible(hwnd_) && !animRunning_) {
-                    SetTimer(hwnd_, kAnimTimerId, 16, nullptr);
-                    animRunning_ = true;
+                if (IsWindowVisible(hwnd_)) {
+                    EnsureAnimTimer();
                 }
                 ResizeSwapChain(LOWORD(lp), HIWORD(lp));
             }
@@ -1976,14 +2452,15 @@ LRESULT ModernConsoleWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
             mouseTracked_ = false;
             hoverHitIdx_ = -1;
             hoverNodeIdx_ = -1;
+            hoverSparklineIdx_ = -1;
             InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
         case WM_GETMINMAXINFO: {
             auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
             if (mmi) {
                 const float invScale = static_cast<float>(std::max<UINT>(96, GetDpiForWindow(hwnd_))) / 96.0f;
-                mmi->ptMinTrackSize.x = static_cast<LONG>(1040.0f * invScale);
-                mmi->ptMinTrackSize.y = static_cast<LONG>(660.0f * invScale);
+                mmi->ptMinTrackSize.x = static_cast<LONG>(1080.0f * invScale);
+                mmi->ptMinTrackSize.y = static_cast<LONG>(680.0f * invScale);
             }
             return 0;
         }
@@ -2016,6 +2493,14 @@ LRESULT ModernConsoleWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         case WM_CLOSE:
             if (callbacks_.onMinimizeToTray) callbacks_.onMinimizeToTray();
             return 0;
+        case WM_NCDESTROY: {
+            StopAnimTimer();
+            DiscardDeviceResources();
+            HWND h = hwnd_;
+            hwnd_ = nullptr;
+            if (h) SetWindowLongPtrW(h, GWLP_USERDATA, 0);
+            return DefWindowProcW(h, msg, wp, lp);
+        }
         default:
             break;
     }

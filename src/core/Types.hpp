@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cmath>
 #include <array>
 #include <cstdint>
 #include <string>
@@ -249,6 +250,13 @@ struct TelemetrySnapshot {
     std::vector<std::string> csvRows;
     std::vector<std::string> pendingFileLogs;
     std::vector<std::string> pendingCsvRows;
+    bool isElevated = false;
+    bool serviceInstalled = false;
+    bool serviceRunning = false;
+    uint16_t activeCtrlPort = 0;
+    uint16_t activeDataPort = 0;
+    bool bluetoothSupported = false;
+    std::string lastHardwareDetail;
 };
 
 [[nodiscard]] constexpr const char* SeriesToString(ThinkPadSeries s) noexcept {
@@ -290,6 +298,25 @@ struct TelemetrySnapshot {
         case EcPortType::WmiAcpiOnly: return "Native WMI/ACPI Only";
     }
     return "EC Type1 (0x1604/0x1600)";
+}
+
+[[nodiscard]] inline int ToInternalCelsius(int value, bool isFahrenheit) noexcept {
+    return isFahrenheit
+        ? static_cast<int>(std::round((static_cast<double>(value) - 32.0) * 5.0 / 9.0))
+        : value;
+}
+
+[[nodiscard]] inline int FromInternalCelsius(int celsius, bool isFahrenheit) noexcept {
+    return isFahrenheit
+        ? static_cast<int>(std::round(static_cast<double>(celsius) * 9.0 / 5.0 + 32.0))
+        : celsius;
+}
+
+[[nodiscard]] inline int ToInternalDeltaC(int delta, bool isFahrenheit) noexcept {
+    if (delta <= 0) return 0;
+    return isFahrenheit
+        ? static_cast<int>(std::round(static_cast<double>(delta) * 5.0 / 9.0))
+        : delta;
 }
 
 } // namespace tpfan

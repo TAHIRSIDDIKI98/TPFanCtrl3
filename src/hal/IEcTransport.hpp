@@ -15,6 +15,10 @@ public:
     virtual std::string Name() const = 0;
     virtual TransportTier Tier() const = 0;
     virtual bool SupportsRawEcWrite() const = 0;
+    virtual bool SupportsBluetoothControl() const { return false; }
+    virtual uint16_t ActualCtrlPort() const { return 0; }
+    virtual uint16_t ActualDataPort() const { return 0; }
+    virtual std::string LastErrorDetail() const { return {}; }
 
     virtual bool ReadTelemetry(EcRawState& outState) = 0;
     virtual bool WriteFanLevel(int fanIndex, int level) = 0;

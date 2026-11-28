@@ -1,4 +1,5 @@
 #include "ClassicDialogWindow.hpp"
+#include "../core/EcMemoryMap.hpp"
 #include "../../res/resource.h"
 
 #include <algorithm>
@@ -83,14 +84,16 @@ void ClassicDialogWindow::BuildControls() {
         HWND hCtrl = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style,
                                      sc(x), sc(y), sc(w), sc(h), hwnd_,
                                      reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), hInstance_, nullptr);
-        SendMessageW(hCtrl, WM_SETFONT, reinterpret_cast<WPARAM>(mono ? monoFont_ : uiFont_), TRUE);
+        if (hCtrl) {
+            SendMessageW(hCtrl, WM_SETFONT, reinterpret_cast<WPARAM>(mono ? monoFont_ : uiFont_), TRUE);
+        }
         return hCtrl;
     };
 
     if (slim_) {
         addCtrl(L"BUTTON", L"Temps", BS_GROUPBOX, 8, 8, 228, 175, -1);
-        addCtrl(L"EDIT", L"", ES_MULTILINE | ES_READONLY | WS_BORDER | WS_VSCROLL, 16, 26, 212, 128, IDC_CLASSIC_TEMPS, true);
-        addCtrl(L"BUTTON", L"all", BS_AUTORADIOBUTTON | WS_GROUP, 24, 158, 50, 18, IDC_CLASSIC_SHOW_ALL);
+        addCtrl(L"EDIT", L"", ES_MULTILINE | ES_READONLY | WS_BORDER | WS_VSCROLL | WS_TABSTOP, 16, 26, 212, 128, IDC_CLASSIC_TEMPS, true);
+        addCtrl(L"BUTTON", L"all", BS_AUTORADIOBUTTON | WS_GROUP | WS_TABSTOP, 24, 158, 50, 18, IDC_CLASSIC_SHOW_ALL);
         addCtrl(L"BUTTON", L"active", BS_AUTORADIOBUTTON, 90, 158, 70, 18, IDC_CLASSIC_SHOW_ACT);
 
         addCtrl(L"BUTTON", L"Fan Control", BS_GROUPBOX, 8, 188, 228, 225, -1);
@@ -98,21 +101,27 @@ void ClassicDialogWindow::BuildControls() {
         addCtrl(L"EDIT", L"", ES_READONLY | WS_BORDER, 16, 234, 96, 22, IDC_CLASSIC_SWITCH);
         addCtrl(L"EDIT", L"", ES_READONLY | WS_BORDER, 120, 234, 108, 22, IDC_CLASSIC_SPEED);
 
-        addCtrl(L"BUTTON", L"BIOS", BS_AUTORADIOBUTTON | WS_GROUP, 18, 264, 90, 18, IDC_CLASSIC_MODE_BIOS);
-        addCtrl(L"BUTTON", L"Smart", BS_AUTORADIOBUTTON, 18, 286, 90, 18, IDC_CLASSIC_MODE_SMART);
-        addCtrl(L"BUTTON", L"Manual", BS_AUTORADIOBUTTON, 18, 308, 70, 18, IDC_CLASSIC_MODE_MAN);
-        addCtrl(L"EDIT", L"0", ES_NUMBER | WS_BORDER, 96, 306, 48, 22, IDC_CLASSIC_MAN_EDIT);
-        addCtrl(L"STATIC", L"(0-7,64,128)", 0, 148, 309, 74, 18, -1);
+        addCtrl(L"BUTTON", L"BIOS", BS_AUTORADIOBUTTON | WS_GROUP | WS_TABSTOP, 18, 262, 62, 18, IDC_CLASSIC_MODE_BIOS);
+        addCtrl(L"BUTTON", L"Smart", BS_AUTORADIOBUTTON, 84, 262, 60, 18, IDC_CLASSIC_MODE_SMART);
+        addCtrl(L"BUTTON", L"S1", BS_PUSHBUTTON | WS_TABSTOP, 148, 260, 36, 22, IDC_CLASSIC_SMART1);
+        addCtrl(L"BUTTON", L"S2", BS_PUSHBUTTON | WS_TABSTOP, 188, 260, 36, 22, IDC_CLASSIC_SMART2);
 
-        addCtrl(L"BUTTON", L"Modern Console", BS_PUSHBUTTON, 16, 342, 104, 26, IDC_CLASSIC_TO_MODERN);
-        addCtrl(L"BUTTON", L"Export INI", BS_PUSHBUTTON, 124, 342, 104, 26, IDC_CLASSIC_EXPORT_INI);
+        addCtrl(L"BUTTON", L"Manual", BS_AUTORADIOBUTTON | WS_TABSTOP, 18, 294, 68, 18, IDC_CLASSIC_MODE_MAN);
+        addCtrl(L"BUTTON", L"-", BS_PUSHBUTTON | WS_TABSTOP, 90, 291, 24, 22, IDC_CLASSIC_MAN_DEC);
+        addCtrl(L"EDIT", L"0", ES_NUMBER | WS_BORDER | WS_TABSTOP, 116, 291, 42, 22, IDC_CLASSIC_MAN_EDIT);
+        addCtrl(L"BUTTON", L"+", BS_PUSHBUTTON | WS_TABSTOP, 160, 291, 24, 22, IDC_CLASSIC_MAN_INC);
+        addCtrl(L"BUTTON", L"Set", BS_PUSHBUTTON | WS_TABSTOP, 188, 291, 36, 22, IDC_CLASSIC_MAN_APPLY);
+        addCtrl(L"STATIC", L"Valid levels: 0-7, 64 (Max), 128 (BIOS)", 0, 18, 318, 208, 16, -1);
+
+        addCtrl(L"BUTTON", L"Modern Console", BS_PUSHBUTTON | WS_TABSTOP, 16, 344, 104, 26, IDC_CLASSIC_TO_MODERN);
+        addCtrl(L"BUTTON", L"Export INI", BS_PUSHBUTTON | WS_TABSTOP, 124, 344, 104, 26, IDC_CLASSIC_EXPORT_INI);
         return;
     }
 
     // Standard Classic Layout matching fancontrol.rc Dialog 9000 / TPFC2.png
     addCtrl(L"BUTTON", L"Temperatures", BS_GROUPBOX, 10, 8, 175, 198, -1);
-    addCtrl(L"EDIT", L"", ES_MULTILINE | ES_READONLY | WS_BORDER | WS_VSCROLL, 18, 26, 159, 152, IDC_CLASSIC_TEMPS, true);
-    addCtrl(L"BUTTON", L"all", BS_AUTORADIOBUTTON | WS_GROUP, 26, 182, 48, 18, IDC_CLASSIC_SHOW_ALL);
+    addCtrl(L"EDIT", L"", ES_MULTILINE | ES_READONLY | WS_BORDER | WS_VSCROLL | WS_TABSTOP, 18, 26, 159, 152, IDC_CLASSIC_TEMPS, true);
+    addCtrl(L"BUTTON", L"all", BS_AUTORADIOBUTTON | WS_GROUP | WS_TABSTOP, 26, 182, 48, 18, IDC_CLASSIC_SHOW_ALL);
     addCtrl(L"BUTTON", L"active", BS_AUTORADIOBUTTON, 84, 182, 68, 18, IDC_CLASSIC_SHOW_ACT);
 
     addCtrl(L"BUTTON", L"TPFanControl", BS_GROUPBOX, 194, 8, 264, 198, -1);
@@ -121,21 +130,26 @@ void ClassicDialogWindow::BuildControls() {
 
     addCtrl(L"STATIC", L"Switch", 0, 204, 60, 42, 18, -1);
     addCtrl(L"EDIT", L"", ES_READONLY | WS_BORDER, 250, 57, 56, 22, IDC_CLASSIC_SWITCH);
-    addCtrl(L"STATIC", L"Speed", 0, 314, 60, 40, 18, -1);
-    addCtrl(L"EDIT", L"", ES_READONLY | WS_BORDER, 356, 57, 92, 22, IDC_CLASSIC_SPEED);
+    addCtrl(L"STATIC", L"Speed", 0, 310, 60, 40, 18, -1);
+    addCtrl(L"EDIT", L"", ES_READONLY | WS_BORDER, 352, 57, 96, 22, IDC_CLASSIC_SPEED);
 
     addCtrl(L"STATIC", L"Mode", 0, 204, 90, 42, 18, -1);
-    addCtrl(L"BUTTON", L"BIOS (embedded controller)", BS_AUTORADIOBUTTON | WS_GROUP, 250, 89, 195, 18, IDC_CLASSIC_MODE_BIOS);
-    addCtrl(L"BUTTON", L"Smart (TPFanControl.ini)", BS_AUTORADIOBUTTON, 250, 111, 195, 18, IDC_CLASSIC_MODE_SMART);
-    addCtrl(L"BUTTON", L"Manual", BS_AUTORADIOBUTTON, 250, 134, 68, 18, IDC_CLASSIC_MODE_MAN);
-    addCtrl(L"EDIT", L"0", ES_NUMBER | WS_BORDER, 322, 132, 46, 22, IDC_CLASSIC_MAN_EDIT);
-    addCtrl(L"STATIC", L"(0-7,64,128)", 0, 372, 135, 76, 18, -1);
+    addCtrl(L"BUTTON", L"BIOS (embedded controller)", BS_AUTORADIOBUTTON | WS_GROUP | WS_TABSTOP, 250, 88, 198, 18, IDC_CLASSIC_MODE_BIOS);
+    addCtrl(L"BUTTON", L"Smart", BS_AUTORADIOBUTTON, 250, 110, 74, 18, IDC_CLASSIC_MODE_SMART);
+    addCtrl(L"BUTTON", L"SM 1", BS_PUSHBUTTON | WS_TABSTOP, 332, 108, 54, 21, IDC_CLASSIC_SMART1);
+    addCtrl(L"BUTTON", L"SM 2", BS_PUSHBUTTON | WS_TABSTOP, 392, 108, 54, 21, IDC_CLASSIC_SMART2);
 
-    addCtrl(L"BUTTON", L"Modern Dark Console", BS_PUSHBUTTON, 204, 168, 134, 26, IDC_CLASSIC_TO_MODERN);
-    addCtrl(L"BUTTON", L"Export INI", BS_PUSHBUTTON, 346, 168, 102, 26, IDC_CLASSIC_EXPORT_INI);
+    addCtrl(L"BUTTON", L"Manual", BS_AUTORADIOBUTTON, 250, 134, 64, 18, IDC_CLASSIC_MODE_MAN);
+    addCtrl(L"BUTTON", L"-", BS_PUSHBUTTON | WS_TABSTOP, 316, 132, 22, 22, IDC_CLASSIC_MAN_DEC);
+    addCtrl(L"EDIT", L"0", ES_NUMBER | WS_BORDER | WS_TABSTOP, 340, 132, 40, 22, IDC_CLASSIC_MAN_EDIT);
+    addCtrl(L"BUTTON", L"+", BS_PUSHBUTTON | WS_TABSTOP, 382, 132, 22, 22, IDC_CLASSIC_MAN_INC);
+    addCtrl(L"BUTTON", L"Set", BS_PUSHBUTTON | WS_TABSTOP, 408, 132, 40, 22, IDC_CLASSIC_MAN_APPLY);
+
+    addCtrl(L"BUTTON", L"Modern Dark Console", BS_PUSHBUTTON | WS_TABSTOP, 204, 168, 134, 26, IDC_CLASSIC_TO_MODERN);
+    addCtrl(L"BUTTON", L"Export INI", BS_PUSHBUTTON | WS_TABSTOP, 346, 168, 102, 26, IDC_CLASSIC_EXPORT_INI);
 
     addCtrl(L"BUTTON", L"Log (see TPFanControl.log)", BS_GROUPBOX, 466, 8, 392, 198, -1);
-    addCtrl(L"EDIT", L"", ES_MULTILINE | ES_AUTOVSCROLL | ES_AUTOHSCROLL | ES_READONLY | WS_BORDER | WS_VSCROLL | WS_HSCROLL,
+    addCtrl(L"EDIT", L"", ES_MULTILINE | ES_AUTOVSCROLL | ES_AUTOHSCROLL | ES_READONLY | WS_BORDER | WS_VSCROLL | WS_HSCROLL | WS_TABSTOP,
             476, 26, 372, 168, IDC_CLASSIC_LOG, true);
 
     addCtrl(L"BUTTON", L"Status", BS_GROUPBOX, 194, 212, 664, 58, -1);
@@ -150,15 +164,44 @@ void ClassicDialogWindow::Show(bool visible) {
     if (visible) SetForegroundWindow(hwnd_);
 }
 
+void ClassicDialogWindow::SetStayOnTop(bool stayOnTop) {
+    if (!hwnd_) return;
+    SetWindowPos(hwnd_, stayOnTop ? HWND_TOPMOST : HWND_NOTOPMOST,
+                 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+}
+
+void ClassicDialogWindow::CommitManualEdit() {
+    if (!hwnd_) return;
+    BOOL ok = FALSE;
+    const int rawVal = static_cast<int>(GetDlgItemInt(hwnd_, IDC_CLASSIC_MAN_EDIT, &ok, FALSE));
+    if (!ok) {
+        updating_ = true;
+        SetDlgItemTextW(hwnd_, IDC_CLASSIC_MAN_EDIT, std::to_wstring(lastManualLevel_).c_str());
+        updating_ = false;
+        return;
+    }
+    const int snapped = SnapToDiscreteFanStop(rawVal);
+    lastManualLevel_ = snapped;
+    updating_ = true;
+    SetDlgItemTextW(hwnd_, IDC_CLASSIC_MAN_EDIT, std::to_wstring(snapped).c_str());
+    updating_ = false;
+    if (callbacks_.onSetFanManualLevel) {
+        callbacks_.onSetFanManualLevel(0, snapped);
+    } else if (callbacks_.onSetManualLevel) {
+        callbacks_.onSetManualLevel(snapped);
+    }
+}
+
 void ClassicDialogWindow::SyncFromState(
     const TelemetrySnapshot& snap,
     const AppConfig& cfg,
-    const ThinkPadModelProfile& /*model*/) {
+    const ThinkPadModelProfile& model) {
     if (!hwnd_) return;
     updating_ = true;
+    lastManualLevel_ = snap.manualSpeedFan1;
 
     const char* unit = cfg.fahrenheit ? "° F" : "° C";
-    const int dispMax = cfg.fahrenheit ? (snap.maxTempC * 9 / 5 + 32) : snap.maxTempC;
+    const int dispMax = FromInternalCelsius(snap.maxTempC, cfg.fahrenheit);
 
     std::string stateText;
     if (snap.fan1Ctrl & 0x80) {
@@ -166,22 +209,38 @@ void ClassicDialogWindow::SyncFromState(
     } else if (snap.fan1Ctrl == 64) {
         stateText = "0x40 (Disengaged / Full Speed)";
     } else {
-        char buf[64];
-        std::snprintf(buf, sizeof(buf), "0x%02x (Fan Level %d, Non Bios)", snap.fan1Ctrl, snap.fan1Ctrl & 0x3F);
+        char buf[80];
+        std::snprintf(buf, sizeof(buf), "0x%02x (L%d%s)",
+                      snap.fan1Ctrl, snap.fan1Ctrl & 0x3F,
+                      snap.currentMode == FanMode::Smart ? (snap.smartProfileIndex == 0 ? ", SM1" : ", SM2") : ", Manual");
         stateText = buf;
     }
-    SetDlgItemTextW(hwnd_, IDC_CLASSIC_STATE, ToWide(stateText).c_str());
+    const std::wstring wState = ToWide(stateText);
+    if (wState != cachedState_) {
+        cachedState_ = wState;
+        SetDlgItemTextW(hwnd_, IDC_CLASSIC_STATE, cachedState_.c_str());
+    }
 
-    SetDlgItemTextW(hwnd_, IDC_CLASSIC_SWITCH, ToWide(std::to_string(dispMax) + unit).c_str());
-    SetDlgItemTextW(hwnd_, IDC_CLASSIC_SPEED,
-                    ToWide(std::to_string(snap.fan1Rpm) + "/" + std::to_string(snap.fan2Rpm) + " RPM").c_str());
+    const std::wstring wSwitch = ToWide(std::to_string(dispMax) + unit);
+    if (wSwitch != cachedSwitch_) {
+        cachedSwitch_ = wSwitch;
+        SetDlgItemTextW(hwnd_, IDC_CLASSIC_SWITCH, cachedSwitch_.c_str());
+    }
+    const std::string rpmText = (model.fanCount >= 2)
+        ? (std::to_string(snap.fan1Rpm) + "/" + std::to_string(snap.fan2Rpm) + " RPM")
+        : (std::to_string(snap.fan1Rpm) + " RPM");
+    const std::wstring wSpeed = ToWide(rpmText);
+    if (wSpeed != cachedSpeed_) {
+        cachedSpeed_ = wSpeed;
+        SetDlgItemTextW(hwnd_, IDC_CLASSIC_SPEED, cachedSpeed_.c_str());
+    }
 
     std::string temps;
     for (const auto& s : snap.sensors) {
         if (s.active || cfg.showAll) {
             char line[96];
             if (s.active) {
-                const int val = cfg.fahrenheit ? (s.biasedTempC * 9 / 5 + 32) : s.biasedTempC;
+                const int val = FromInternalCelsius(s.biasedTempC, cfg.fahrenheit);
                 std::snprintf(line, sizeof(line), "%d %s %d%s (0x%02x)\r\n",
                               s.index + 1, s.name.c_str(), val, unit, s.ecAddr);
             } else {
@@ -191,7 +250,11 @@ void ClassicDialogWindow::SyncFromState(
             temps += line;
         }
     }
-    SetDlgItemTextW(hwnd_, IDC_CLASSIC_TEMPS, ToWide(temps).c_str());
+    const std::wstring wTemps = ToWide(temps);
+    if (wTemps != cachedTemps_) {
+        cachedTemps_ = wTemps;
+        SetDlgItemTextW(hwnd_, IDC_CLASSIC_TEMPS, cachedTemps_.c_str());
+    }
 
     CheckRadioButton(hwnd_, IDC_CLASSIC_MODE_BIOS, IDC_CLASSIC_MODE_MAN,
                      snap.currentMode == FanMode::Bios ? IDC_CLASSIC_MODE_BIOS :
@@ -200,20 +263,33 @@ void ClassicDialogWindow::SyncFromState(
                      cfg.showAll ? IDC_CLASSIC_SHOW_ALL : IDC_CLASSIC_SHOW_ACT);
 
     HWND hManEdit = GetDlgItem(hwnd_, IDC_CLASSIC_MAN_EDIT);
-    if (hManEdit && GetFocus() != hManEdit) {
+    if (hManEdit && GetFocus() != hManEdit && cachedManEdit_ != snap.manualSpeedFan1) {
+        cachedManEdit_ = snap.manualSpeedFan1;
         SetDlgItemTextW(hwnd_, IDC_CLASSIC_MAN_EDIT, std::to_wstring(snap.manualSpeedFan1).c_str());
     }
 
     if (!slim_) {
-        SetDlgItemTextW(hwnd_, IDC_CLASSIC_STATUS, ToWide(snap.statusLine).c_str());
-        SetDlgItemTextW(hwnd_, IDC_CLASSIC_LAST, ToWide(snap.lastActionLine).c_str());
+        const std::wstring wStatus = ToWide(snap.statusLine);
+        if (wStatus != cachedStatus_) {
+            cachedStatus_ = wStatus;
+            SetDlgItemTextW(hwnd_, IDC_CLASSIC_STATUS, cachedStatus_.c_str());
+        }
+        const std::wstring wLast = ToWide(snap.lastActionLine);
+        if (wLast != cachedLast_) {
+            cachedLast_ = wLast;
+            SetDlgItemTextW(hwnd_, IDC_CLASSIC_LAST, cachedLast_.c_str());
+        }
 
         std::string logText;
         for (const auto& l : snap.logs) {
             logText += l + "\r\n";
         }
-        SetDlgItemTextW(hwnd_, IDC_CLASSIC_LOG, ToWide(logText).c_str());
-        SendDlgItemMessageW(hwnd_, IDC_CLASSIC_LOG, EM_LINESCROLL, 0, 9999);
+        const std::wstring wLog = ToWide(logText);
+        if (wLog != cachedLog_) {
+            cachedLog_ = wLog;
+            SetDlgItemTextW(hwnd_, IDC_CLASSIC_LOG, cachedLog_.c_str());
+            SendDlgItemMessageW(hwnd_, IDC_CLASSIC_LOG, EM_LINESCROLL, 0, 9999);
+        }
     }
 
     updating_ = false;
@@ -243,12 +319,30 @@ LRESULT ClassicDialogWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
                 callbacks_.onSetMode(FanMode::Bios);
             } else if (id == IDC_CLASSIC_MODE_SMART && code == BN_CLICKED && callbacks_.onSetMode) {
                 callbacks_.onSetMode(FanMode::Smart);
+            } else if (id == IDC_CLASSIC_SMART1 && code == BN_CLICKED && callbacks_.onSetSmartProfile) {
+                callbacks_.onSetSmartProfile(0);
+            } else if (id == IDC_CLASSIC_SMART2 && code == BN_CLICKED && callbacks_.onSetSmartProfile) {
+                callbacks_.onSetSmartProfile(1);
             } else if (id == IDC_CLASSIC_MODE_MAN && code == BN_CLICKED && callbacks_.onSetMode) {
                 callbacks_.onSetMode(FanMode::Manual);
-            } else if (id == IDC_CLASSIC_MAN_EDIT && code == EN_CHANGE && callbacks_.onSetManualLevel) {
-                BOOL ok = FALSE;
-                int val = static_cast<int>(GetDlgItemInt(hwnd_, IDC_CLASSIC_MAN_EDIT, &ok, FALSE));
-                if (ok) callbacks_.onSetManualLevel(val);
+            } else if (id == IDC_CLASSIC_MAN_EDIT && code == EN_KILLFOCUS) {
+                CommitManualEdit();
+            } else if (id == IDC_CLASSIC_MAN_APPLY && code == BN_CLICKED) {
+                CommitManualEdit();
+            } else if (id == IDC_CLASSIC_MAN_DEC && code == BN_CLICKED) {
+                const int next = StepDiscreteFanStop(lastManualLevel_, -1);
+                lastManualLevel_ = next;
+                updating_ = true;
+                SetDlgItemTextW(hwnd_, IDC_CLASSIC_MAN_EDIT, std::to_wstring(next).c_str());
+                updating_ = false;
+                if (callbacks_.onSetFanManualLevel) callbacks_.onSetFanManualLevel(0, next);
+            } else if (id == IDC_CLASSIC_MAN_INC && code == BN_CLICKED) {
+                const int next = StepDiscreteFanStop(lastManualLevel_, +1);
+                lastManualLevel_ = next;
+                updating_ = true;
+                SetDlgItemTextW(hwnd_, IDC_CLASSIC_MAN_EDIT, std::to_wstring(next).c_str());
+                updating_ = false;
+                if (callbacks_.onSetFanManualLevel) callbacks_.onSetFanManualLevel(0, next);
             } else if (id == IDC_CLASSIC_SHOW_ALL && code == BN_CLICKED && callbacks_.onSetShowAll) {
                 callbacks_.onSetShowAll(true);
             } else if (id == IDC_CLASSIC_SHOW_ACT && code == BN_CLICKED && callbacks_.onSetShowAll) {
@@ -263,6 +357,12 @@ LRESULT ClassicDialogWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         case WM_CLOSE:
             if (callbacks_.onMinimizeToTray) callbacks_.onMinimizeToTray();
             return 0;
+        case WM_NCDESTROY: {
+            HWND h = hwnd_;
+            hwnd_ = nullptr;
+            if (h) SetWindowLongPtrW(h, GWLP_USERDATA, 0);
+            return DefWindowProcW(h, msg, wp, lp);
+        }
         default:
             break;
     }

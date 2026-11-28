@@ -39,6 +39,10 @@ std::wstring ToWide(const std::string& s) {
 } // namespace
 
 bool TrayIconHost::Attach(HWND ownerHwnd, HINSTANCE hInstance) {
+    if (!ownerHwnd) return false;
+    if (attached_ || currentDynamicIcon_) {
+        Detach();
+    }
     ownerHwnd_ = ownerHwnd;
     hInstance_ = hInstance;
     nid_ = {};
@@ -50,6 +54,8 @@ bool TrayIconHost::Attach(HWND ownerHwnd, HINSTANCE hInstance) {
     nid_.hIcon = LoadIconW(hInstance_, MAKEINTRESOURCEW(IDI_TRAY_BLUE));
     wcscpy_s(nid_.szTip, L"TPFanCtrl3");
     attached_ = Shell_NotifyIconW(NIM_ADD, &nid_) != FALSE;
+    hasCachedIcon_ = false;
+    cachedTooltip_.clear();
     return attached_;
 }
 
@@ -62,11 +68,15 @@ void TrayIconHost::Detach() {
         DestroyIcon(currentDynamicIcon_);
         currentDynamicIcon_ = nullptr;
     }
+    hasCachedIcon_ = false;
+    cachedTooltip_.clear();
 }
 
 void TrayIconHost::RebuildOnTaskbarRestart() {
     if (!ownerHwnd_) return;
     attached_ = Shell_NotifyIconW(NIM_ADD, &nid_) != FALSE;
+    hasCachedIcon_ = false;
+    cachedTooltip_.clear();
 }
 
 HICON TrayIconHost::CreateDynamicTempIcon(
@@ -77,6 +87,7 @@ HICON TrayIconHost::CreateDynamicTempIcon(
     UINT dpi) {
     const int size = MulDiv(16, static_cast<int>(dpi), 96);
     HDC screenDc = GetDC(nullptr);
+    if (!screenDc) return nullptr;
     HDC memDc = CreateCompatibleDC(screenDc);
     HDC maskDc = CreateCompatibleDC(screenDc);
 
@@ -91,6 +102,14 @@ HICON TrayIconHost::CreateDynamicTempIcon(
     void* bits = nullptr;
     HBITMAP colorBmp = CreateDIBSection(screenDc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
     HBITMAP maskBmp = CreateBitmap(size, size, 1, 1, nullptr);
+    if (!memDc || !maskDc || !colorBmp || !maskBmp) {
+        if (colorBmp) DeleteObject(colorBmp);
+        if (maskBmp) DeleteObject(maskBmp);
+        if (memDc) DeleteDC(memDc);
+        if (maskDc) DeleteDC(maskDc);
+        ReleaseDC(nullptr, screenDc);
+        return nullptr;
+    }
 
     HGDIOBJ oldColor = SelectObject(memDc, colorBmp);
     HGDIOBJ oldMask = SelectObject(maskDc, maskBmp);
@@ -105,34 +124,40 @@ HICON TrayIconHost::CreateDynamicTempIcon(
     if (iconColorFan && fanRunning && color == TrayColor::Blue) {
         bg = RGB(16, 155, 102);
     }
-    HBRUSH bgBrush = CreateSolidBrush(bg);
-    FillRect(memDc, &rc, bgBrush);
-    DeleteObject(bgBrush);
+    if (HBRUSH bgBrush = CreateSolidBrush(bg)) {
+        FillRect(memDc, &rc, bgBrush);
+        DeleteObject(bgBrush);
+    }
 
     // Crisp 1px border
-    HPEN borderPen = CreatePen(PS_SOLID, 1, RGB(24, 24, 27));
-    HGDIOBJ oldPen = SelectObject(memDc, borderPen);
-    HGDIOBJ oldNullBrush = SelectObject(memDc, GetStockObject(NULL_BRUSH));
-    Rectangle(memDc, 0, 0, size, size);
-    SelectObject(memDc, oldNullBrush);
-    SelectObject(memDc, oldPen);
-    DeleteObject(borderPen);
+    if (HPEN borderPen = CreatePen(PS_SOLID, 1, RGB(24, 24, 27))) {
+        HGDIOBJ oldPen = SelectObject(memDc, borderPen);
+        HGDIOBJ oldNullBrush = SelectObject(memDc, GetStockObject(NULL_BRUSH));
+        Rectangle(memDc, 0, 0, size, size);
+        SelectObject(memDc, oldNullBrush);
+        SelectObject(memDc, oldPen);
+        DeleteObject(borderPen);
+    }
 
-    // Draw temperature digits
+    // Draw temperature digits (scale down slightly for 3-digit Fahrenheit values)
+    const int clampedTemp = std::clamp(tempDisplay, 0, 999);
+    const int fontPt = (clampedTemp >= 100) ? 8 : 10;
     HFONT font = CreateFontW(
-        -MulDiv(10, static_cast<int>(dpi), 96), 0, 0, 0, FW_BOLD,
+        -MulDiv(fontPt, static_cast<int>(dpi), 96), 0, 0, 0, FW_BOLD,
         FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
         CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FIXED_PITCH | FF_SWISS, L"Segoe UI");
-    HGDIOBJ oldFont = SelectObject(memDc, font);
+    HGDIOBJ oldFont = font ? SelectObject(memDc, font) : nullptr;
     SetBkMode(memDc, TRANSPARENT);
     SetTextColor(memDc, RGB(255, 255, 255));
 
     wchar_t numBuf[8]{};
-    swprintf_s(numBuf, L"%d", std::clamp(tempDisplay, 0, 199));
+    swprintf_s(numBuf, L"%d", clampedTemp);
     DrawTextW(memDc, numBuf, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-    SelectObject(memDc, oldFont);
-    DeleteObject(font);
+    if (font) {
+        SelectObject(memDc, oldFont);
+        DeleteObject(font);
+    }
     SelectObject(memDc, oldColor);
     SelectObject(memDc, oldMask);
 
@@ -153,7 +178,7 @@ HICON TrayIconHost::CreateDynamicTempIcon(
 void TrayIconHost::Update(const TelemetrySnapshot& snap, const AppConfig& cfg) {
     if (!attached_) return;
 
-    const int dispTemp = cfg.fahrenheit ? (snap.maxTempC * 9 / 5 + 32) : snap.maxTempC;
+    const int dispTemp = FromInternalCelsius(snap.maxTempC, cfg.fahrenheit);
     const bool fanRunning = (snap.fan1Rpm > 0 || snap.fan2Rpm > 0);
     UINT dpi = 96;
     if (ownerHwnd_) {
@@ -161,29 +186,60 @@ void TrayIconHost::Update(const TelemetrySnapshot& snap, const AppConfig& cfg) {
         if (dpi == 0) dpi = 96;
     }
 
-    if (cfg.showTempIcon) {
-        HICON newIcon = CreateDynamicTempIcon(dispTemp, snap.trayColor, fanRunning, cfg.iconColorFan, dpi);
-        if (newIcon) {
-            if (currentDynamicIcon_) DestroyIcon(currentDynamicIcon_);
-            currentDynamicIcon_ = newIcon;
-            nid_.hIcon = currentDynamicIcon_;
+    const bool iconChanged = !hasCachedIcon_ ||
+        cachedTemp_ != dispTemp ||
+        cachedColor_ != snap.trayColor ||
+        cachedFanRunning_ != fanRunning ||
+        cachedIconColorFan_ != cfg.iconColorFan ||
+        cachedShowTempIcon_ != cfg.showTempIcon ||
+        cachedDpi_ != dpi;
+
+    if (iconChanged) {
+        if (cfg.showTempIcon) {
+            HICON newIcon = CreateDynamicTempIcon(dispTemp, snap.trayColor, fanRunning, cfg.iconColorFan, dpi);
+            if (newIcon) {
+                if (currentDynamicIcon_) DestroyIcon(currentDynamicIcon_);
+                currentDynamicIcon_ = newIcon;
+                nid_.hIcon = currentDynamicIcon_;
+            }
+        } else {
+            int resId = IDI_TRAY_BLUE;
+            switch (snap.trayColor) {
+                case TrayColor::Gray: resId = IDI_TRAY_GRAY; break;
+                case TrayColor::Blue: resId = IDI_TRAY_BLUE; break;
+                case TrayColor::Yellow: resId = IDI_TRAY_YELLOW; break;
+                case TrayColor::Orange: resId = IDI_TRAY_ORANGE; break;
+                case TrayColor::Red: resId = IDI_TRAY_RED; break;
+            }
+            nid_.hIcon = LoadIconW(hInstance_, MAKEINTRESOURCEW(resId));
         }
-    } else {
-        int resId = IDI_TRAY_BLUE;
-        switch (snap.trayColor) {
-            case TrayColor::Gray: resId = IDI_TRAY_GRAY; break;
-            case TrayColor::Blue: resId = IDI_TRAY_BLUE; break;
-            case TrayColor::Yellow: resId = IDI_TRAY_YELLOW; break;
-            case TrayColor::Orange: resId = IDI_TRAY_ORANGE; break;
-            case TrayColor::Red: resId = IDI_TRAY_RED; break;
-        }
-        nid_.hIcon = LoadIconW(hInstance_, MAKEINTRESOURCEW(resId));
+        hasCachedIcon_ = true;
+        cachedTemp_ = dispTemp;
+        cachedColor_ = snap.trayColor;
+        cachedFanRunning_ = fanRunning;
+        cachedIconColorFan_ = cfg.iconColorFan;
+        cachedShowTempIcon_ = cfg.showTempIcon;
+        cachedDpi_ = dpi;
     }
 
     std::wstring tip = L"TPFanCtrl3: " + ToWide(snap.titleSummary) +
                        L" | " + std::to_wstring(snap.fan1Rpm) + L"/" + std::to_wstring(snap.fan2Rpm) + L" RPM";
-    wcsncpy_s(nid_.szTip, tip.c_str(), _TRUNCATE);
-    Shell_NotifyIconW(NIM_MODIFY, &nid_);
+    const bool tipChanged = (tip != cachedTooltip_);
+    if (iconChanged || tipChanged) {
+        wcsncpy_s(nid_.szTip, tip.c_str(), _TRUNCATE);
+        cachedTooltip_ = std::move(tip);
+        Shell_NotifyIconW(NIM_MODIFY, &nid_);
+    }
+}
+
+void TrayIconHost::ShowBalloon(const std::wstring& title, const std::wstring& message, DWORD infoFlags) {
+    if (!attached_ || !ownerHwnd_) return;
+    NOTIFYICONDATAW bnid = nid_;
+    bnid.uFlags = NIF_INFO;
+    bnid.dwInfoFlags = infoFlags;
+    wcsncpy_s(bnid.szInfoTitle, title.c_str(), _TRUNCATE);
+    wcsncpy_s(bnid.szInfo, message.c_str(), _TRUNCATE);
+    Shell_NotifyIconW(NIM_MODIFY, &bnid);
 }
 
 void TrayIconHost::ShowContextMenu(HWND ownerHwnd, const TelemetrySnapshot& snap, const AppConfig& cfg) {
@@ -194,6 +250,8 @@ void TrayIconHost::ShowContextMenu(HWND ownerHwnd, const TelemetrySnapshot& snap
                 cfg.uiStyle == UiStyle::ClassicDialog ? L"Switch to Modern Dark Console" : L"Switch to Classic Dialog");
     AppendMenuW(menu, MF_STRING | (cfg.uiStyle == UiStyle::MiniHud ? MF_CHECKED : 0),
                 IDM_TRAY_MINI_HUD, L"Compact Floating Mini-HUD");
+    AppendMenuW(menu, MF_STRING | (cfg.stayOnTop ? MF_CHECKED : 0),
+                IDM_TRAY_STAY_ON_TOP, L"Always on Top");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
     AppendMenuW(menu, MF_STRING | (snap.currentMode == FanMode::Bios ? MF_CHECKED : 0),
@@ -208,8 +266,14 @@ void TrayIconHost::ShowContextMenu(HWND ownerHwnd, const TelemetrySnapshot& snap
                 IDM_TRAY_MANUAL, L"Manual Mode");
 
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, IDM_TRAY_BLUETOOTH, L"Toggle Bluetooth EC");
+    if (!snap.isElevated) {
+        AppendMenuW(menu, MF_STRING, IDM_TRAY_ELEVATE, L"Restart as Administrator (UAC)");
+    }
+    AppendMenuW(menu, MF_STRING, IDM_TRAY_REPROBE, L"Re-probe Hardware Transports");
+    AppendMenuW(menu, MF_STRING | (snap.bluetoothSupported ? 0 : MF_GRAYED),
+                IDM_TRAY_BLUETOOTH, snap.bluetoothSupported ? L"Toggle Bluetooth Radio" : L"Bluetooth Radio (Unavailable)");
     AppendMenuW(menu, MF_STRING, IDM_TRAY_EXPORT_INI, L"Export TPFanControl.ini...");
+    AppendMenuW(menu, MF_STRING, IDM_TRAY_OPEN_DIR, L"Open App Folder");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, IDM_TRAY_EXIT, L"End Program (Restore BIOS)");
 

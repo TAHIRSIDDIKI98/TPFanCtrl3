@@ -34,6 +34,7 @@ public:
 #ifdef _WIN32
     bool Create(HINSTANCE hInstance, WindowCallbacks callbacks, bool stayOnTop);
     void Show(bool visible);
+    void SetStayOnTop(bool stayOnTop);
     void SyncFromState(
         const TelemetrySnapshot& snap,
         const AppConfig& cfg,
@@ -64,6 +65,20 @@ private:
         int pointIdx = 0;
     };
 
+    struct ChamferGeoEntry {
+        int keyW = 0;
+        int keyH = 0;
+        int keyCut = 0;
+        ID2D1PathGeometry* geo = nullptr;
+    };
+
+    struct ArcGeoEntry {
+        int keyR = 0;
+        int keyDeg0 = 0;
+        int keyDeg1 = 0;
+        ID2D1PathGeometry* geo = nullptr;
+    };
+
     static LRESULT CALLBACK WndProcStatic(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
     LRESULT HandleMessage(UINT msg, WPARAM wp, LPARAM lp);
 
@@ -71,6 +86,8 @@ private:
     bool CreateSwapChainBitmaps();
     void ResizeSwapChain(UINT width, UINT height);
     void DiscardDeviceResources();
+    void EnsureAnimTimer();
+    void StopAnimTimer();
     void StepAnimation();
     void Render();
     void RenderEmergencyProtocolOverlay(float W, float H);
@@ -80,18 +97,24 @@ private:
     void OnPointerUp(float x, float y);
     void OnWheel(int delta);
     void OnKeyDown(WPARAM vk);
+    void TriggerHitAction(const HitRect& h);
+    void ShowToast(const std::wstring& msg);
+    bool MatchesFocusTarget(const HitRect& h) const;
 
     void UpdateSliderFromPoint(int fanIndex, float x);
     void UpdateSimSliderFromPoint(DragTarget target, float x);
     void UpdateCurveNodeFromPoint(float x, float y);
     int MapXToSliderLevel(float x, const D2D1_RECT_F& trackRect) const;
 
+    ID2D1PathGeometry* GetOrCreateChamferGeo(float w, float h, float cut);
+    ID2D1PathGeometry* GetOrCreateArcGeo(float radius, float deg0, float deg1);
     void FillChamferedPanel(
         const D2D1_RECT_F& rect,
         float cut,
         ID2D1Brush* fill,
         ID2D1Brush* border,
-        ID2D1Brush* cornerAccent = nullptr);
+        ID2D1Brush* cornerAccent = nullptr,
+        bool drawFocusRing = false);
 
     void DrawArcTachometer(
         D2D1_POINT_2F center,
@@ -147,6 +170,9 @@ private:
     ID2D1Bitmap1* sceneBitmap_ = nullptr;
     ID2D1Effect* glitchEffect_ = nullptr;
     ID2D1StrokeStyle* roundStroke_ = nullptr;
+    ID2D1PathGeometry* cachedThumbGeo_ = nullptr;
+    std::vector<ChamferGeoEntry> chamferGeoCache_;
+    std::vector<ArcGeoEntry> arcGeoCache_;
 
     IDWriteTextFormat* fmtUi_ = nullptr;
     IDWriteTextFormat* fmtUiBold_ = nullptr;
@@ -196,6 +222,7 @@ private:
     D2D1_RECT_F simGpuTrackRect_{};
     D2D1_RECT_F simAmbTrackRect_{};
     D2D1_RECT_F chartRect_{};
+    D2D1_RECT_F sparklineRect_{};
 
     float animFan1Rpm_ = 0.0f;
     float animFan2Rpm_ = 0.0f;
@@ -208,6 +235,16 @@ private:
     bool lastEmergencyState_ = false;
     bool lastEmergencyFault_ = false;
     bool animRunning_ = false;
+
+    std::wstring toastMessage_;
+    int toastFramesRemaining_ = 0;
+
+    bool keyboardFocusVisible_ = false;
+    std::string focusAction_;
+    int focusArg1_ = 0;
+    int focusArg2_ = 0;
+    std::string focusStrArg_;
+    int hoverSparklineIdx_ = -1;
 
     DragTarget dragTarget_ = DragTarget::None;
     int dragNodeFan_ = 0;

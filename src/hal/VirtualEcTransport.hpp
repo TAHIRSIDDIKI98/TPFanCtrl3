@@ -14,6 +14,8 @@ public:
     std::string Name() const override { return "Virtual EC (Safe Dry-Run)"; }
     TransportTier Tier() const override { return TransportTier::VirtualDryRun; }
     bool SupportsRawEcWrite() const override { return true; }
+    bool SupportsBluetoothControl() const override { return true; }
+    std::string LastErrorDetail() const override { return "Offline curve dry-run harness active (real EC in BIOS 0x80)."; }
 
     bool ReadTelemetry(EcRawState& outState) override;
     bool WriteFanLevel(int fanIndex, int level) override;

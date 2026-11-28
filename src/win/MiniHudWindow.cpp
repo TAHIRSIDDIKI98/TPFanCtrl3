@@ -61,7 +61,7 @@ D2D1_POINT_2F PolarPt(D2D1_POINT_2F c, float r, float degFromTop) {
 
 } // namespace
 
-bool MiniHudWindow::Create(HINSTANCE hInstance, WindowCallbacks callbacks) {
+bool MiniHudWindow::Create(HINSTANCE hInstance, WindowCallbacks callbacks, bool stayOnTop) {
     hInstance_ = hInstance;
     callbacks_ = std::move(callbacks);
 
@@ -102,8 +102,9 @@ bool MiniHudWindow::Create(HINSTANCE hInstance, WindowCallbacks callbacks) {
     const int xPos = std::max<int>(wa.left + 20, wa.right - 424);
     const int yPos = std::max<int>(wa.top + 20, wa.bottom - 142);
 
+    const DWORD exStyle = WS_EX_TOOLWINDOW | (stayOnTop ? WS_EX_TOPMOST : 0);
     hwnd_ = CreateWindowExW(
-        WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+        exStyle,
         wc.lpszClassName,
         L"TPFanCtrl3 Mini-HUD",
         WS_POPUP,
@@ -126,19 +127,55 @@ bool MiniHudWindow::Create(HINSTANCE hInstance, WindowCallbacks callbacks) {
     return true;
 }
 
+void MiniHudWindow::EnsureAnimTimer() {
+    if (hwnd_ && !animRunning_ && IsWindowVisible(hwnd_)) {
+        SetTimer(hwnd_, kAnimTimerId, 16, nullptr);
+        animRunning_ = true;
+    }
+}
+
+void MiniHudWindow::StopAnimTimer() {
+    if (hwnd_ && animRunning_) {
+        KillTimer(hwnd_, kAnimTimerId);
+        animRunning_ = false;
+    }
+}
+
+void MiniHudWindow::ClampToWorkArea() {
+    if (!hwnd_) return;
+    RECT wr{};
+    if (!GetWindowRect(hwnd_, &wr)) return;
+    HMONITOR mon = MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{sizeof(mi)};
+    if (!GetMonitorInfoW(mon, &mi)) return;
+    const RECT& wa = mi.rcWork;
+    const int w = wr.right - wr.left;
+    const int h = wr.bottom - wr.top;
+    const int maxLeft = std::max<int>(wa.left, wa.right - w);
+    const int maxTop = std::max<int>(wa.top, wa.bottom - h);
+    const int nx = std::clamp<int>(wr.left, wa.left, maxLeft);
+    const int ny = std::clamp<int>(wr.top, wa.top, maxTop);
+    if (nx != wr.left || ny != wr.top) {
+        SetWindowPos(hwnd_, nullptr, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
 void MiniHudWindow::Show(bool visible) {
     if (!hwnd_) return;
     ShowWindow(hwnd_, visible ? SW_SHOWNOACTIVATE : SW_HIDE);
     if (visible) {
-        if (!animRunning_) {
-            SetTimer(hwnd_, kAnimTimerId, 16, nullptr);
-            animRunning_ = true;
-        }
+        ClampToWorkArea();
+        EnsureAnimTimer();
         InvalidateRect(hwnd_, nullptr, FALSE);
-    } else if (animRunning_) {
-        KillTimer(hwnd_, kAnimTimerId);
-        animRunning_ = false;
+    } else {
+        StopAnimTimer();
     }
+}
+
+void MiniHudWindow::SetStayOnTop(bool stayOnTop) {
+    if (!hwnd_) return;
+    SetWindowPos(hwnd_, stayOnTop ? HWND_TOPMOST : HWND_NOTOPMOST,
+                 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 }
 
 void MiniHudWindow::SyncFromState(
@@ -149,6 +186,11 @@ void MiniHudWindow::SyncFromState(
     cfg_ = cfg;
     model_ = model;
     if (hwnd_ && IsWindowVisible(hwnd_)) {
+        if (snap_.overheatAlert || snap_.emergencyActive ||
+            animFan1Rpm_ != static_cast<float>(snap_.fan1Rpm) ||
+            animFan2Rpm_ != static_cast<float>(snap_.fan2Rpm)) {
+            EnsureAnimTimer();
+        }
         InvalidateRect(hwnd_, nullptr, FALSE);
     }
 }
@@ -207,6 +249,13 @@ void MiniHudWindow::DiscardDeviceResources() {
     rel(brCrimson_);
     rel(brCrimsonGlow_);
     rel(brMint_);
+    for (auto& entry : arcGeoCache_) {
+        if (entry.geo) entry.geo->Release();
+    }
+    arcGeoCache_.clear();
+    rel(cachedFrameGeo_);
+    cachedFrameW_ = 0.0f;
+    cachedFrameH_ = 0.0f;
     rel(rt_);
 }
 
@@ -240,7 +289,49 @@ void MiniHudWindow::StepAnimation() {
 
     if (dirty && hwnd_ && IsWindowVisible(hwnd_)) {
         InvalidateRect(hwnd_, nullptr, FALSE);
+    } else if (!dirty) {
+        StopAnimTimer();
     }
+}
+
+ID2D1PathGeometry* MiniHudWindow::GetOrCreateArcGeo(float radius, float deg0, float deg1) {
+    if (!d2dFactory_ || deg1 <= deg0 + 0.5f || radius <= 1.0f) return nullptr;
+    const int kr = static_cast<int>(std::round(radius * 2.0f));
+    const int kd0 = static_cast<int>(std::round(deg0 * 2.0f));
+    const int kd1 = static_cast<int>(std::round(deg1 * 2.0f));
+    for (const auto& entry : arcGeoCache_) {
+        if (entry.keyR == kr && entry.keyDeg0 == kd0 && entry.keyDeg1 == kd1) {
+            return entry.geo;
+        }
+    }
+    if (arcGeoCache_.size() >= 64) {
+        for (auto& entry : arcGeoCache_) {
+            if (entry.geo) entry.geo->Release();
+        }
+        arcGeoCache_.clear();
+    }
+    ID2D1PathGeometry* geo = nullptr;
+    if (SUCCEEDED(d2dFactory_->CreatePathGeometry(&geo))) {
+        ID2D1GeometrySink* sink = nullptr;
+        if (SUCCEEDED(geo->Open(&sink))) {
+            const float qDeg0 = static_cast<float>(kd0) * 0.5f;
+            const float qDeg1 = static_cast<float>(kd1) * 0.5f;
+            const auto p0 = PolarPt({0.0f, 0.0f}, radius, qDeg0);
+            const auto p1 = PolarPt({0.0f, 0.0f}, radius, qDeg1);
+            sink->BeginFigure(p0, D2D1_FIGURE_BEGIN_HOLLOW);
+            D2D1_ARC_SEGMENT arc{};
+            arc.point = p1;
+            arc.size = D2D1::SizeF(radius, radius);
+            arc.sweepDirection = D2D1_SWEEP_DIRECTION_CLOCKWISE;
+            arc.arcSize = ((qDeg1 - qDeg0) > 180.0f) ? D2D1_ARC_SIZE_LARGE : D2D1_ARC_SIZE_SMALL;
+            sink->AddArc(&arc);
+            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+            sink->Close();
+            sink->Release();
+        }
+        arcGeoCache_.push_back({kr, kd0, kd1, geo});
+    }
+    return geo;
 }
 
 void MiniHudWindow::DrawMiniArc(
@@ -255,26 +346,10 @@ void MiniHudWindow::DrawMiniArc(
     const float sweepDeg = 240.0f;
 
     auto drawArcSpan = [&](float deg0, float deg1, ID2D1Brush* br, float width) {
-        if (!d2dFactory_ || deg1 <= deg0 + 0.5f) return;
-        ID2D1PathGeometry* geo = nullptr;
-        if (SUCCEEDED(d2dFactory_->CreatePathGeometry(&geo))) {
-            ID2D1GeometrySink* sink = nullptr;
-            if (SUCCEEDED(geo->Open(&sink))) {
-                const auto p0 = PolarPt(center, radius, deg0);
-                const auto p1 = PolarPt(center, radius, deg1);
-                sink->BeginFigure(p0, D2D1_FIGURE_BEGIN_HOLLOW);
-                D2D1_ARC_SEGMENT arc{};
-                arc.point = p1;
-                arc.size = D2D1::SizeF(radius, radius);
-                arc.sweepDirection = D2D1_SWEEP_DIRECTION_CLOCKWISE;
-                arc.arcSize = ((deg1 - deg0) > 180.0f) ? D2D1_ARC_SIZE_LARGE : D2D1_ARC_SIZE_SMALL;
-                sink->AddArc(&arc);
-                sink->EndFigure(D2D1_FIGURE_END_OPEN);
-                sink->Close();
-                sink->Release();
-            }
+        if (ID2D1PathGeometry* geo = GetOrCreateArcGeo(radius, deg0, deg1)) {
+            rt_->SetTransform(D2D1::Matrix3x2F::Translation(center.x, center.y));
             rt_->DrawGeometry(geo, br, width, roundStroke_);
-            geo->Release();
+            rt_->SetTransform(D2D1::Matrix3x2F::Identity());
         }
     };
 
@@ -314,34 +389,42 @@ void MiniHudWindow::Render() {
     rt_->BeginDraw();
     rt_->Clear(HexColor(0x07080D));
 
-    // Chamfered outer frame with overheat / emergency pulse
+    // Chamfered outer frame with cached geometry and overheat / emergency pulse
     const bool alertState = snap_.overheatAlert || snap_.emergencyActive;
     ID2D1SolidColorBrush* frameAccent = alertState ? brCrimson_ : brCyan_;
     if (d2dFactory_) {
-        ID2D1PathGeometry* geo = nullptr;
-        if (SUCCEEDED(d2dFactory_->CreatePathGeometry(&geo))) {
-            ID2D1GeometrySink* sink = nullptr;
-            if (SUCCEEDED(geo->Open(&sink))) {
-                const float c = 10.0f;
-                sink->BeginFigure(D2D1::Point2F(c, 1.0f), D2D1_FIGURE_BEGIN_FILLED);
-                sink->AddLine(D2D1::Point2F(W - 1.0f, 1.0f));
-                sink->AddLine(D2D1::Point2F(W - 1.0f, H - c));
-                sink->AddLine(D2D1::Point2F(W - c, H - 1.0f));
-                sink->AddLine(D2D1::Point2F(1.0f, H - 1.0f));
-                sink->AddLine(D2D1::Point2F(1.0f, c));
-                sink->EndFigure(D2D1_FIGURE_END_CLOSED);
-                sink->Close();
-                sink->Release();
+        if (!cachedFrameGeo_ || cachedFrameW_ != W || cachedFrameH_ != H) {
+            if (cachedFrameGeo_) {
+                cachedFrameGeo_->Release();
+                cachedFrameGeo_ = nullptr;
             }
-            rt_->FillGeometry(geo, brSurface_);
+            if (SUCCEEDED(d2dFactory_->CreatePathGeometry(&cachedFrameGeo_))) {
+                ID2D1GeometrySink* sink = nullptr;
+                if (SUCCEEDED(cachedFrameGeo_->Open(&sink))) {
+                    const float c = 10.0f;
+                    sink->BeginFigure(D2D1::Point2F(c, 1.0f), D2D1_FIGURE_BEGIN_FILLED);
+                    sink->AddLine(D2D1::Point2F(W - 1.0f, 1.0f));
+                    sink->AddLine(D2D1::Point2F(W - 1.0f, H - c));
+                    sink->AddLine(D2D1::Point2F(W - c, H - 1.0f));
+                    sink->AddLine(D2D1::Point2F(1.0f, H - 1.0f));
+                    sink->AddLine(D2D1::Point2F(1.0f, c));
+                    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                    sink->Close();
+                    sink->Release();
+                }
+                cachedFrameW_ = W;
+                cachedFrameH_ = H;
+            }
+        }
+        if (cachedFrameGeo_) {
+            rt_->FillGeometry(cachedFrameGeo_, brSurface_);
             if (alertState) {
                 const float alpha = 0.25f + 0.25f * std::sin(pulsePhase_);
                 brCrimsonGlow_->SetOpacity(alpha * 2.5f);
-                rt_->DrawGeometry(geo, brCrimsonGlow_, 4.0f);
+                rt_->DrawGeometry(cachedFrameGeo_, brCrimsonGlow_, 4.0f);
                 brCrimsonGlow_->SetOpacity(0.28f);
             }
-            rt_->DrawGeometry(geo, frameAccent, 1.4f);
-            geo->Release();
+            rt_->DrawGeometry(cachedFrameGeo_, frameAccent, 1.4f);
         }
     }
 
@@ -353,7 +436,7 @@ void MiniHudWindow::Render() {
     };
 
     // Left Zone: Peak Temperature & Power State
-    const int dispTemp = cfg_.fahrenheit ? (snap_.maxTempC * 9 / 5 + 32) : snap_.maxTempC;
+    const int dispTemp = FromInternalCelsius(snap_.maxTempC, cfg_.fahrenheit);
     const wchar_t* uStr = cfg_.fahrenheit ? L"°F" : L"°C";
     ID2D1SolidColorBrush* tempBr = alertState ? brCrimson_
         : ((snap_.maxTempC >= 72) ? brYellow_ : ((snap_.maxTempC >= 58) ? brCyan_ : brMint_));
@@ -364,7 +447,7 @@ void MiniHudWindow::Render() {
     drawTxt(std::to_wstring(dispTemp) + uStr, D2D1::RectF(14.0f, 28.0f, 104.0f, 64.0f), fmtTemp_, tempBr);
     drawTxt(ToWide(ThermalProfileToString(cfg_.thermalProfile)),
             D2D1::RectF(14.0f, 70.0f, 104.0f, 88.0f), fmtMonoSmall_, brText_);
-    drawTxt(snap_.sandboxActive ? L"SANDBOX" : (snap_.onAcPower ? L"MAINS" : L"BATTERY"),
+    drawTxt(snap_.sandboxActive ? L"DRY-RUN" : (snap_.onAcPower ? L"MAINS" : L"BATTERY"),
             D2D1::RectF(14.0f, 90.0f, 104.0f, 106.0f), fmtMonoSmall_, snap_.sandboxActive ? brYellow_ : brMint_);
 
     // Middle Zone: Dual 60fps Mini Radial Tachometers
@@ -414,7 +497,8 @@ LRESULT CALLBACK MiniHudWindow::WndProcStatic(HWND hwnd, UINT msg, WPARAM wp, LP
 }
 
 LRESULT MiniHudWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
-    const float dpiScale = 96.0f / static_cast<float>(std::max<UINT>(96, GetDpiForWindow(hwnd_)));
+    const UINT winDpi = hwnd_ ? std::max<UINT>(96, GetDpiForWindow(hwnd_)) : 96;
+    const float dpiScale = 96.0f / static_cast<float>(winDpi);
     switch (msg) {
         case WM_TIMER:
             if (wp == kAnimTimerId && IsWindowVisible(hwnd_)) {
@@ -444,8 +528,12 @@ LRESULT MiniHudWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
                              suggested->bottom - suggested->top,
                              SWP_NOZORDER | SWP_NOACTIVATE);
             }
+            ClampToWorkArea();
             return 0;
         }
+        case WM_EXITSIZEMOVE:
+            ClampToWorkArea();
+            return 0;
         case WM_LBUTTONDOWN: {
             const float x = static_cast<float>(static_cast<short>(LOWORD(lp))) * dpiScale;
             const float y = static_cast<float>(static_cast<short>(HIWORD(lp))) * dpiScale;
@@ -503,6 +591,14 @@ LRESULT MiniHudWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         case WM_CLOSE:
             if (callbacks_.onMinimizeToTray) callbacks_.onMinimizeToTray();
             return 0;
+        case WM_NCDESTROY: {
+            StopAnimTimer();
+            DiscardDeviceResources();
+            HWND h = hwnd_;
+            hwnd_ = nullptr;
+            if (h) SetWindowLongPtrW(h, GWLP_USERDATA, 0);
+            return DefWindowProcW(h, msg, wp, lp);
+        }
         default:
             break;
     }

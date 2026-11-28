@@ -22,6 +22,10 @@ public:
     std::string Name() const override { return backendName_; }
     TransportTier Tier() const override { return TransportTier::DirectEc; }
     bool SupportsRawEcWrite() const override { return available_; }
+    bool SupportsBluetoothControl() const override { return available_; }
+    uint16_t ActualCtrlPort() const override { return available_ ? ecCtrlPort_ : 0; }
+    uint16_t ActualDataPort() const override { return available_ ? ecDataPort_ : 0; }
+    std::string LastErrorDetail() const override { return lastError_; }
 
     const EcMemoryMap& MemoryMap() const { return memMap_; }
     void SetDebugSink(std::function<void(const std::string&)> sink);
@@ -54,6 +58,7 @@ private:
     bool allowPortFailover_ = true;
     bool useTwr_ = false;
     std::string backendName_ = "Direct EC (Unavailable)";
+    std::string lastError_;
     uint16_t ecCtrlPort_ = 0x1604;
     uint16_t ecDataPort_ = 0x1600;
     int lastFan1Rpm_ = 0;

@@ -125,7 +125,8 @@ bool DynamicEcPortTransport::TryInitPawnIO() {
 
     HMODULE mod = tryLoadDll();
     if (!mod) {
-        EmitDebug("PawnIOLib.dll not found in application directory or %ProgramFiles%\\PawnIO.");
+        lastError_ = "PawnIOLib.dll not found in application directory or %ProgramFiles%\\PawnIO.";
+        EmitDebug(lastError_);
         return false;
     }
 
@@ -142,7 +143,8 @@ bool DynamicEcPortTransport::TryInitPawnIO() {
     // Service reachability probe only: every module candidate below opens its own executor.
     void* handle = nullptr;
     if (openFn(&handle) < 0 || !handle) {
-        EmitDebug("pawnio_open failed (PawnIO kernel service not installed or inaccessible).");
+        lastError_ = "pawnio_open failed (PawnIO kernel service not installed, stopped, or requires Administrator).";
+        EmitDebug(lastError_);
         FreeLibrary(mod);
         return false;
     }
@@ -316,7 +318,11 @@ bool DynamicEcPortTransport::TryInitPawnIO() {
     }
 
     if (!moduleVerified) {
-        EmitDebug("PawnIO opened, but no EC module/port pair produced live telemetry.");
+        ecCtrlPort_ = memMap_.cmdPort;
+        ecDataPort_ = memMap_.dataPort;
+        allowPortFailover_ = true;
+        lastError_ = "PawnIO opened, but no EC module/port pair returned live non-mirrored telemetry.";
+        EmitDebug(lastError_);
         if (legacyEcMutex_) {
             CloseHandle(static_cast<HANDLE>(legacyEcMutex_));
             legacyEcMutex_ = nullptr;
@@ -333,8 +339,12 @@ bool DynamicEcPortTransport::TryInitPawnIO() {
     std::snprintf(backend, sizeof(backend), "Direct EC (PawnIO · %s @ 0x%04X/0x%04X)",
                   loadedModuleName.c_str(), ecCtrlPort_, ecDataPort_);
     backendName_ = backend;
-    EmitDebug("Initialized PawnIO runtime bind using module " + loadedModuleName +
-              " on port pair 0x" + std::to_string(ecCtrlPort_) + "/0x" + std::to_string(ecDataPort_));
+    lastError_ = "Live PawnIO EC verified (" + loadedModuleName + ").";
+    char initDbg[192];
+    std::snprintf(initDbg, sizeof(initDbg),
+                  "Initialized PawnIO runtime bind using module %s on port pair 0x%04X/0x%04X",
+                  loadedModuleName.c_str(), ecCtrlPort_, ecDataPort_);
+    EmitDebug(initDbg);
     return true;
 #else
     return false;
@@ -382,6 +392,9 @@ bool DynamicEcPortTransport::TryInitTVicPort() {
 
 bool DynamicEcPortTransport::Initialize() {
 #ifdef _WIN32
+    if (available_) return true;
+    ecCtrlPort_ = memMap_.cmdPort;
+    ecDataPort_ = memMap_.dataPort;
     if (memMap_.portType == EcPortType::WmiAcpiOnly) {
         available_ = false;
         driverKind_ = PortDriverKind::None;
@@ -396,10 +409,14 @@ bool DynamicEcPortTransport::Initialize() {
     available_ = false;
     driverKind_ = PortDriverKind::None;
     backendName_ = "Direct EC Not Loaded (HVCI/No Driver)";
+    if (lastError_.empty()) {
+        lastError_ = "Direct EC driver (PawnIO / TVicPort) not loaded or elevation required.";
+    }
     return false;
 #else
     available_ = false;
     driverKind_ = PortDriverKind::None;
+    lastError_ = "Direct EC port I/O requires Windows.";
     return false;
 #endif
 }
@@ -594,54 +611,78 @@ bool DynamicEcPortTransport::PrepareEcTransactionUnlocked(bool allowFailover) {
 bool DynamicEcPortTransport::ReadByteFromECUnlocked(int offset, uint8_t& outData) {
     if (!available_ || offset < 0 || offset > 255) return false;
 
-    if (!PrepareEcTransactionUnlocked(true)) return false;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (attempt > 0) {
+#ifdef _WIN32
+            Sleep(5);
+#endif
+        }
+        if (!PrepareEcTransactionUnlocked(attempt == 0)) continue;
 
-    if (!WritePortByte(ecCtrlPort_, kEcCmdRead)) return false;
-    if (!WaitForFlags(ecCtrlPort_, kEcFlagIbf, false, 1000)) {
-        EmitDebug("EC IBF wait timeout after read command (0x80).");
-        return false;
+        if (!WritePortByte(ecCtrlPort_, kEcCmdRead)) continue;
+        if (!WaitForFlags(ecCtrlPort_, kEcFlagIbf, false, 1000)) {
+            lastError_ = "EC IBF wait timeout after read command (0x80).";
+            EmitDebug(lastError_);
+            continue;
+        }
+
+        if (!WritePortByte(ecDataPort_, static_cast<uint8_t>(offset))) continue;
+        if (!WaitForFlags(ecCtrlPort_, kEcFlagIbf, false, 1000)) {
+            lastError_ = "EC IBF wait timeout after read offset write.";
+            EmitDebug(lastError_);
+            continue;
+        }
+
+        // Require OBF assertion before reading ecDataPort_; returning stale data on timeout masks errors.
+        if (!WaitForFlags(ecCtrlPort_, kEcFlagObf, true, 250)) {
+            lastError_ = "EC OBF wait timeout waiting for register value.";
+            EmitDebug(lastError_);
+            continue;
+        }
+
+        outData = ReadPortByte(ecDataPort_);
+        return true;
     }
 
-    if (!WritePortByte(ecDataPort_, static_cast<uint8_t>(offset))) return false;
-    if (!WaitForFlags(ecCtrlPort_, kEcFlagIbf, false, 1000)) {
-        EmitDebug("EC IBF wait timeout after read offset write.");
-        return false;
-    }
-
-    // Require OBF assertion before reading ecDataPort_; returning stale data on timeout masks errors.
-    if (!WaitForFlags(ecCtrlPort_, kEcFlagObf, true, 250)) {
-        EmitDebug("EC OBF wait timeout waiting for register value.");
-        return false;
-    }
-
-    outData = ReadPortByte(ecDataPort_);
-    return true;
+    return false;
 }
 
 bool DynamicEcPortTransport::WriteByteToECUnlocked(int offset, uint8_t data) {
     if (!available_ || offset < 0 || offset > 255) return false;
 
-    if (!PrepareEcTransactionUnlocked(false)) return false;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (attempt > 0) {
+#ifdef _WIN32
+            Sleep(5);
+#endif
+        }
+        if (!PrepareEcTransactionUnlocked(false)) continue;
 
-    if (!WritePortByte(ecCtrlPort_, kEcCmdWrite)) return false;
-    if (!WaitForFlags(ecCtrlPort_, kEcFlagIbf, false, 1000)) {
-        EmitDebug("EC IBF wait timeout after write command (0x81).");
-        return false;
+        if (!WritePortByte(ecCtrlPort_, kEcCmdWrite)) continue;
+        if (!WaitForFlags(ecCtrlPort_, kEcFlagIbf, false, 1000)) {
+            lastError_ = "EC IBF wait timeout after write command (0x81).";
+            EmitDebug(lastError_);
+            continue;
+        }
+
+        if (!WritePortByte(ecDataPort_, static_cast<uint8_t>(offset))) continue;
+        if (!WaitForFlags(ecCtrlPort_, kEcFlagIbf, false, 1000)) {
+            lastError_ = "EC IBF wait timeout after write offset.";
+            EmitDebug(lastError_);
+            continue;
+        }
+
+        if (!WritePortByte(ecDataPort_, data)) continue;
+        if (!WaitForFlags(ecCtrlPort_, kEcFlagIbf, false, 1000)) {
+            lastError_ = "EC IBF wait timeout after write data.";
+            EmitDebug(lastError_);
+            continue;
+        }
+
+        return true;
     }
 
-    if (!WritePortByte(ecDataPort_, static_cast<uint8_t>(offset))) return false;
-    if (!WaitForFlags(ecCtrlPort_, kEcFlagIbf, false, 1000)) {
-        EmitDebug("EC IBF wait timeout after write offset.");
-        return false;
-    }
-
-    if (!WritePortByte(ecDataPort_, data)) return false;
-    if (!WaitForFlags(ecCtrlPort_, kEcFlagIbf, false, 1000)) {
-        EmitDebug("EC IBF wait timeout after write data.");
-        return false;
-    }
-
-    return true;
+    return false;
 }
 
 bool DynamicEcPortTransport::ReadTwrSensorsUnlocked(std::array<int, 12>& outSensors) {
@@ -727,13 +768,15 @@ bool DynamicEcPortTransport::ReadTelemetry(EcRawState& outState) {
 
     if (memMap_.supportsDualFanSwitch) {
         if (!WriteByteToECUnlocked(memMap_.fanSwitchReg, 0x01)) return false;
-        uint8_t lo2 = 0, hi2 = 0;
-        if (!ReadByteFromECUnlocked(memMap_.fanSpeedLowReg, lo2)) return false;
-        if (!ReadByteFromECUnlocked(memMap_.fanSpeedHighReg, hi2)) return false;
+        uint8_t lo2 = 0, hi2 = 0, ctrl2 = outState.fan2Ctrl;
+        const bool okFan2 = ReadByteFromECUnlocked(memMap_.fanSpeedLowReg, lo2) &&
+                            ReadByteFromECUnlocked(memMap_.fanSpeedHighReg, hi2) &&
+                            ReadByteFromECUnlocked(memMap_.fanCtrlReg, ctrl2);
+        const bool restoredBank0 = WriteByteToECUnlocked(memMap_.fanSwitchReg, 0x00);
+        if (!okFan2 || !restoredBank0) return false;
         lastFan2Rpm_ = DecodeTachometerRpm(lo2, hi2, lastFan2Rpm_, memMap_.rpmGlitchThreshold);
         outState.fan2Rpm = lastFan2Rpm_;
-        if (!ReadByteFromECUnlocked(memMap_.fanCtrlReg, outState.fan2Ctrl)) return false;
-        if (!WriteByteToECUnlocked(memMap_.fanSwitchReg, 0x00)) return false;
+        outState.fan2Ctrl = ctrl2;
     }
 
     uint8_t lo1 = 0, hi1 = 0;
@@ -776,6 +819,7 @@ bool DynamicEcPortTransport::ReadTelemetry(EcRawState& outState) {
     }
 
     outState.valid = true;
+    lastError_ = usedTwr ? "Direct EC live (UseTWR row transfer)" : "Direct EC live (per-register PIO)";
     return true;
 }
 
@@ -786,45 +830,53 @@ bool DynamicEcPortTransport::WriteFanLevel(int fanIndex, int level) {
 #ifdef _WIN32
     for (int i = 0; i < 5; ++i) {
         if (profile_.fanCount >= 2 && memMap_.supportsDualFanSwitch && profile_.independentDualFanControl) {
+            bool writeOk = false;
             {
                 EcMutexGuard ecGuard(ecMutex_, legacyEcMutex_);
                 if (!ecGuard.Acquired()) {
                     Sleep(50);
                     continue;
                 }
-                WriteByteToECUnlocked(memMap_.fanSwitchReg, fanIndex == 1 ? 0x01 : 0x00);
-                WriteByteToECUnlocked(memMap_.fanCtrlReg, target);
+                writeOk = WriteByteToECUnlocked(memMap_.fanSwitchReg, fanIndex == 1 ? 0x01 : 0x00) &&
+                          WriteByteToECUnlocked(memMap_.fanCtrlReg, target);
+            }
+            if (!writeOk) {
+                Sleep(100);
+                continue;
             }
             Sleep(100);
             {
                 EcMutexGuard ecGuard(ecMutex_, legacyEcMutex_);
                 uint8_t verify = 0;
-                if (ecGuard.Acquired()) {
-                    WriteByteToECUnlocked(memMap_.fanSwitchReg, fanIndex == 1 ? 0x01 : 0x00);
-                    if (ReadByteFromECUnlocked(memMap_.fanCtrlReg, verify) && verify == target) {
-                        return true;
-                    }
+                if (ecGuard.Acquired() &&
+                    WriteByteToECUnlocked(memMap_.fanSwitchReg, fanIndex == 1 ? 0x01 : 0x00) &&
+                    ReadByteFromECUnlocked(memMap_.fanCtrlReg, verify) &&
+                    verify == target) {
+                    return true;
                 }
             }
         } else {
+            bool writeOk = false;
             {
                 EcMutexGuard ecGuard(ecMutex_, legacyEcMutex_);
                 if (!ecGuard.Acquired()) {
                     Sleep(50);
                     continue;
                 }
-                if (memMap_.supportsDualFanSwitch) {
-                    WriteByteToECUnlocked(memMap_.fanSwitchReg, 0x00);
-                }
-                WriteByteToECUnlocked(memMap_.fanCtrlReg, target);
+                writeOk = (!memMap_.supportsDualFanSwitch || WriteByteToECUnlocked(memMap_.fanSwitchReg, 0x00)) &&
+                          WriteByteToECUnlocked(memMap_.fanCtrlReg, target);
+            }
+            if (!writeOk) {
+                Sleep(100);
+                continue;
             }
             Sleep(100);
             if (memMap_.supportsDualFanSwitch) {
                 {
                     EcMutexGuard ecGuard(ecMutex_, legacyEcMutex_);
                     if (ecGuard.Acquired()) {
-                        WriteByteToECUnlocked(memMap_.fanSwitchReg, 0x01);
-                        WriteByteToECUnlocked(memMap_.fanCtrlReg, target);
+                        (void)(WriteByteToECUnlocked(memMap_.fanSwitchReg, 0x01) &&
+                               WriteByteToECUnlocked(memMap_.fanCtrlReg, target));
                     }
                 }
                 Sleep(100);
@@ -832,18 +884,17 @@ bool DynamicEcPortTransport::WriteFanLevel(int fanIndex, int level) {
             {
                 EcMutexGuard ecGuard(ecMutex_, legacyEcMutex_);
                 uint8_t verify = 0;
-                if (ecGuard.Acquired()) {
-                    if (memMap_.supportsDualFanSwitch) {
-                        WriteByteToECUnlocked(memMap_.fanSwitchReg, 0x00);
-                    }
-                    if (ReadByteFromECUnlocked(memMap_.fanCtrlReg, verify) && verify == target) {
-                        return true;
-                    }
+                if (ecGuard.Acquired() &&
+                    (!memMap_.supportsDualFanSwitch || WriteByteToECUnlocked(memMap_.fanSwitchReg, 0x00)) &&
+                    ReadByteFromECUnlocked(memMap_.fanCtrlReg, verify) &&
+                    verify == target) {
+                    return true;
                 }
             }
         }
         Sleep(250);
     }
+    lastError_ = "EC fan write verification failed after 5 attempts.";
 #else
     (void)fanIndex;
     (void)target;

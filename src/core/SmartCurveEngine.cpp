@@ -66,7 +66,57 @@ SmartCurveEngine::SmartCurveEngine(AppConfig config, std::shared_ptr<IEcTranspor
     if (transport_) {
         snapshot_.activeTransport = transport_->Tier();
         snapshot_.transportLabel = transport_->Name();
+        snapshot_.activeCtrlPort = transport_->ActualCtrlPort();
+        snapshot_.activeDataPort = transport_->ActualDataPort();
+        snapshot_.bluetoothSupported = transport_->SupportsBluetoothControl();
+        snapshot_.lastHardwareDetail = transport_->LastErrorDetail();
     }
+    snapshot_.tempHistory.reserve(61);
+    snapshot_.fan1RpmHistory.reserve(61);
+    snapshot_.fan2RpmHistory.reserve(61);
+    snapshot_.logs.reserve(152);
+    snapshot_.emergencyLog.reserve(42);
+    snapshot_.csvRows.reserve(502);
+    RebuildCaches();
+}
+
+void SmartCurveEngine::RebuildCaches() {
+    auto eqAsciiCI = [](std::string_view a, std::string_view b) {
+        if (a.size() != b.size()) return false;
+        for (size_t i = 0; i < a.size(); ++i) {
+            if (std::tolower(static_cast<unsigned char>(a[i])) !=
+                std::tolower(static_cast<unsigned char>(b[i]))) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    for (size_t i = 0; i < 12; ++i) {
+        const auto& sname = config_.sensorNames[i];
+        cachedIgnoredSensors_[i] = IsIgnoredSensor(config_.ignoreSensors, sname);
+        cachedIsCpu_[i] = eqAsciiCI(sname, "cpu");
+        cachedIsGpu_[i] = eqAsciiCI(sname, "gpu");
+    }
+
+    auto convertCurve = [&](const std::vector<SmartLevelPoint>& src, std::vector<SmartLevelPoint>& dst) {
+        dst.clear();
+        dst.reserve(src.size());
+        for (const auto& pt : src) {
+            SmartLevelPoint c = pt;
+            if (config_.fahrenheit) {
+                c.tempC = ToInternalCelsius(pt.tempC, true);
+                c.hystUp = tpfan::ToInternalDeltaC(pt.hystUp, true);
+                c.hystDown = tpfan::ToInternalDeltaC(pt.hystDown, true);
+            }
+            dst.push_back(c);
+        }
+    };
+
+    convertCurve(config_.smartLevels1, cachedCurve1_);
+    convertCurve(config_.smartLevels2, cachedCurve2_);
+    convertCurve(config_.fan2SmartLevels1, cachedFan2Curve1_);
+    convertCurve(config_.fan2SmartLevels2, cachedFan2Curve2_);
 }
 
 void SmartCurveEngine::UpdateConfig(const AppConfig& config) {
@@ -82,15 +132,24 @@ void SmartCurveEngine::UpdateConfig(const AppConfig& config) {
     for (int i = 0; i < 12; ++i) {
         snapshot_.sensors[static_cast<size_t>(i)].name = config_.sensorNames[static_cast<size_t>(i)];
     }
+    RebuildCaches();
 }
 
 void SmartCurveEngine::SetMode(FanMode mode) {
+    if (config_.activeMode == 0 && !finalSeen_) {
+        config_.activeMode = (mode == FanMode::Manual) ? 3 : ((mode == FanMode::Smart) ? 2 : 1);
+        AppendLog("", "Passive monitor mode (Active=0) -> promoted to active fan control.");
+    }
     snapshot_.currentMode = mode;
     snapshot_.lastSmartLevel1 = -1;
     snapshot_.lastSmartLevel2 = -1;
 }
 
 void SmartCurveEngine::SetSmartProfile(int index) {
+    if (config_.activeMode == 0 && !finalSeen_) {
+        config_.activeMode = 2;
+        AppendLog("", "Passive monitor mode (Active=0) -> promoted to Smart Mode.");
+    }
     const int clamped = (index == 1) ? 1 : 0;
     if (snapshot_.smartProfileIndex != clamped) {
         snapshot_.smartProfileIndex = clamped;
@@ -107,6 +166,10 @@ void SmartCurveEngine::SetManualLevel(int level) {
 }
 
 void SmartCurveEngine::SetFanManualLevel(int fanIndex, int level) {
+    if (config_.activeMode == 0 && !finalSeen_) {
+        config_.activeMode = 3;
+        AppendLog("", "Passive monitor mode (Active=0) -> promoted to Manual Mode.");
+    }
     const int clamped = std::clamp(level, 0, 255);
     if (snapshot_.manualFansLinked || fanIndex == 0) {
         snapshot_.manualSpeedFan1 = clamped;
@@ -165,6 +228,7 @@ std::string SmartCurveEngine::ToggleIgnoreSensor(const std::string& sensorName) 
         joined += tokens[i];
     }
     config_.ignoreSensors = joined;
+    RebuildCaches();
     AppendLog("", std::string("Sensor '") + target + "' " + (removed ? "restored to thermal max" : "ignored in IgnoreSensors"));
     return config_.ignoreSensors;
 }
@@ -175,7 +239,7 @@ void SmartCurveEngine::AdjustSensorOffset(int sensorIndex, int delta) {
     off.offs = std::clamp(off.offs + delta, -15, 15);
     snapshot_.sensors[static_cast<size_t>(sensorIndex)].appliedOffset = off.offs;
     AppendLog("", "Sensor " + config_.sensorNames[static_cast<size_t>(sensorIndex)] +
-                  " offset -> " + std::to_string(off.offs) + " C");
+                  " offset -> " + std::to_string(off.offs) + (config_.fahrenheit ? " F" : " C"));
 }
 
 void SmartCurveEngine::ResetPeaks() {
@@ -233,6 +297,7 @@ bool SmartCurveEngine::SetPowerSource(bool onAcPower, const ThinkPadModelProfile
 
     snapshot_.lastSmartLevel1 = -1;
     snapshot_.lastSmartLevel2 = -1;
+    RebuildCaches();
     AppendLog("", std::string("Power source -> ") + (onAcPower ? "AC Mains" : "Battery") +
                   " · Switched profile to " + ThermalProfileToString(targetProf));
     return true;
@@ -246,6 +311,10 @@ void SmartCurveEngine::SetTransport(std::shared_ptr<IEcTransport> transport, boo
     if (transport_) {
         snapshot_.activeTransport = transport_->Tier();
         snapshot_.transportLabel = transport_->Name();
+        snapshot_.activeCtrlPort = transport_->ActualCtrlPort();
+        snapshot_.activeDataPort = transport_->ActualDataPort();
+        snapshot_.bluetoothSupported = transport_->SupportsBluetoothControl();
+        snapshot_.lastHardwareDetail = transport_->LastErrorDetail();
         AppendLog("", std::string("Transport switched -> ") + snapshot_.transportLabel);
     }
 }
@@ -260,14 +329,37 @@ void SmartCurveEngine::SetLastSavedIniTime(const std::string& ts) {
     snapshot_.lastSavedIniTime = ts;
 }
 
+void SmartCurveEngine::SetHostStatus(bool isElevated, bool serviceInstalled, bool serviceRunning) {
+    snapshot_.isElevated = isElevated;
+    snapshot_.serviceInstalled = serviceInstalled;
+    snapshot_.serviceRunning = serviceRunning;
+}
+
+void SmartCurveEngine::SetFanSensorSource(int fanIndex, const std::string& source) {
+    std::string norm = ToLower(source);
+    if (norm != "cpu" && norm != "gpu" && norm != "max") {
+        norm = "max";
+    }
+    if (fanIndex == 0) {
+        config_.fan1SensorSource = norm;
+        snapshot_.lastSmartLevel1 = -1;
+        AppendLog("", "Fan 1 thermal probe source -> " + norm);
+    } else {
+        config_.fan2SensorSource = norm;
+        snapshot_.lastSmartLevel2 = -1;
+        AppendLog("", "Fan 2 thermal probe source -> " + norm);
+    }
+}
+
 void SmartCurveEngine::OnLidStateChanged(bool closed) {
     if (closed && !snapshot_.isLidClosed) {
         snapshot_.isLidClosed = true;
         snapshot_.modeBeforeLidClose = snapshot_.currentMode;
         snapshot_.currentMode = FanMode::Bios;
+        snapshot_.previousMode = FanMode::Bios;
         AppendLog("", "Lid closed detected -> switching to BIOS Mode (0x80).");
         WriteFanCommand("Lid close", 0, 0x80, "");
-        if (fanCount_ >= 2 && (config_.dualFanIndependent || !snapshot_.manualFansLinked)) {
+        if (fanCount_ >= 2) {
             WriteFanCommand("Lid close", 1, 0x80, "");
         }
     } else if (!closed && snapshot_.isLidClosed) {
@@ -280,10 +372,15 @@ void SmartCurveEngine::OnLidStateChanged(bool closed) {
 }
 
 void SmartCurveEngine::ToggleBluetooth() {
-    if (transport_) {
-        snapshot_.bluetoothEnabled = transport_->ToggleBluetooth(config_.bluetoothEdr);
-        AppendLog("", std::string("Bluetooth EC toggle -> ") + (snapshot_.bluetoothEnabled ? "ON" : "OFF"));
+    if (!transport_) return;
+    if (!transport_->SupportsBluetoothControl()) {
+        const std::string detail = transport_->LastErrorDetail();
+        AppendLog("", "Bluetooth control unavailable on active transport" +
+                      (detail.empty() ? "." : (" (" + detail + ")")));
+        return;
     }
+    snapshot_.bluetoothEnabled = transport_->ToggleBluetooth(config_.bluetoothEdr);
+    AppendLog("", std::string("Bluetooth radio toggle -> ") + (snapshot_.bluetoothEnabled ? "ON" : "OFF"));
 }
 
 std::vector<std::string> SmartCurveEngine::ConsumePendingFileLogs() {
@@ -299,11 +396,11 @@ std::vector<std::string> SmartCurveEngine::ConsumePendingCsvRows() {
 }
 
 int SmartCurveEngine::ToInternalCelsius(int value, bool isFahrenheit) {
-    return isFahrenheit ? ((value - 32) * 5 / 9) : value;
+    return tpfan::ToInternalCelsius(value, isFahrenheit);
 }
 
 int SmartCurveEngine::FromInternalCelsius(int celsius, bool isFahrenheit) {
-    return isFahrenheit ? (celsius * 9 / 5 + 32) : celsius;
+    return tpfan::FromInternalCelsius(celsius, isFahrenheit);
 }
 
 int SmartCurveEngine::EvaluateCurveStep(
@@ -374,7 +471,13 @@ bool SmartCurveEngine::StepCycle(const std::string& timestampStr) {
     if (!transport_) return false;
 
     EcRawState raw;
-    if (!transport_->ReadTelemetry(raw) || !raw.valid) {
+    const bool readOk = transport_->ReadTelemetry(raw);
+    snapshot_.activeCtrlPort = transport_->ActualCtrlPort();
+    snapshot_.activeDataPort = transport_->ActualDataPort();
+    snapshot_.bluetoothSupported = transport_->SupportsBluetoothControl();
+    snapshot_.lastHardwareDetail = transport_->LastErrorDetail();
+
+    if (!readOk || !raw.valid) {
         snapshot_.readErrorCount++;
         const int emergencyErrThresh = std::min(3, std::max(1, config_.maxReadErrors));
         AppendLog(timestampStr, "EC read error #" + std::to_string(snapshot_.readErrorCount) +
@@ -393,8 +496,9 @@ bool SmartCurveEngine::StepCycle(const std::string& timestampStr) {
             AppendLog(timestampStr, "MaxReadErrors reached -> reverting to BIOS mode (0x80).");
             AppendEmergencyLog(timestampStr, "EMERGENCY: MaxReadErrors exceeded -> forcing BIOS 0x80 recovery");
             snapshot_.currentMode = FanMode::Bios;
+            snapshot_.previousMode = FanMode::Bios;
             WriteFanCommand("ErrorFailSafe", 0, 0x80, timestampStr);
-            if (fanCount_ >= 2 && (config_.dualFanIndependent || !snapshot_.manualFansLinked)) {
+            if (fanCount_ >= 2) {
                 WriteFanCommand("ErrorFailSafe", 1, 0x80, timestampStr);
             }
             snapshot_.readErrorCount = 0;
@@ -421,7 +525,7 @@ bool SmartCurveEngine::StepCycle(const std::string& timestampStr) {
         s.name = config_.sensorNames[static_cast<size_t>(i)];
         s.rawTempC = (config_.noExtSensor && i >= 8) ? 0 : raw.rawSensors[static_cast<size_t>(i)];
         s.active = (s.rawTempC > 0 && s.rawTempC < 128);
-        s.ignored = IsIgnoredSensor(config_.ignoreSensors, s.name);
+        s.ignored = cachedIgnoredSensors_[static_cast<size_t>(i)];
 
         if (s.active) {
             const auto& off = config_.sensorOffsets[static_cast<size_t>(i)];
@@ -431,7 +535,9 @@ bool SmartCurveEngine::StepCycle(const std::string& timestampStr) {
                 effectiveOffset = 0;
             }
             s.appliedOffset = effectiveOffset;
-            s.biasedTempC = config_.showBiasedTemps ? (s.rawTempC - effectiveOffset) : s.rawTempC;
+            s.biasedTempC = config_.showBiasedTemps
+                ? std::clamp(s.rawTempC - effectiveOffset, 1, 127)
+                : s.rawTempC;
             if (prevSensorTemps_[static_cast<size_t>(i)] > 0) {
                 if (s.biasedTempC > prevSensorTemps_[static_cast<size_t>(i)]) s.trendDir = 1;
                 else if (s.biasedTempC < prevSensorTemps_[static_cast<size_t>(i)]) s.trendDir = -1;
@@ -452,15 +558,20 @@ bool SmartCurveEngine::StepCycle(const std::string& timestampStr) {
                 maxTemp = s.biasedTempC;
                 imaxTemp = i;
             }
-            if (ToLower(s.name) == "cpu") cpuTemp = s.biasedTempC;
-            if (ToLower(s.name) == "gpu") gpuTemp = s.biasedTempC;
+            if (cachedIsCpu_[static_cast<size_t>(i)]) cpuTemp = s.biasedTempC;
+            if (cachedIsGpu_[static_cast<size_t>(i)]) gpuTemp = s.biasedTempC;
         }
     }
 
     snapshot_.maxTempC = maxTemp;
     snapshot_.iMaxTemp = imaxTemp;
-    snapshot_.fan1TargetTempC = (config_.fan1SensorSource == "cpu" && cpuTemp > 0) ? cpuTemp : maxTemp;
-    snapshot_.fan2TargetTempC = (config_.fan2SensorSource == "gpu" && gpuTemp > 0) ? gpuTemp : maxTemp;
+    auto selectProbeTemp = [&](const std::string& src) {
+        if (src == "cpu" && cpuTemp > 0) return cpuTemp;
+        if (src == "gpu" && gpuTemp > 0) return gpuTemp;
+        return maxTemp;
+    };
+    snapshot_.fan1TargetTempC = selectProbeTemp(config_.fan1SensorSource);
+    snapshot_.fan2TargetTempC = selectProbeTemp(config_.fan2SensorSource);
 
     const int highWarnInternalC = ToInternalCelsius(config_.iconLevels[1], config_.fahrenheit);
     const int criticalThreshC = ToInternalCelsius(config_.criticalTempC, config_.fahrenheit);
@@ -586,9 +697,13 @@ bool SmartCurveEngine::StepCycle(const std::string& timestampStr) {
             AppendLog(timestampStr, "Change Mode -> Manual");
         }
         const int manExitC = ToInternalCelsius(config_.manModeExit, config_.fahrenheit);
-        if (maxTemp > manExitC) {
-            AppendLog(timestampStr, "ManModeExit (" + std::to_string(config_.manModeExit) + unitStr +
-                                        ") exceeded -> switching to Smart Mode immediately.");
+        if (maxTemp > manExitC || snapshot_.criticalThermalEvent) {
+            const std::string reason = snapshot_.criticalThermalEvent
+                ? ("CriticalTempC (" + std::to_string(config_.criticalTempC) + unitStr +
+                   ") reached in Manual mode -> escalating to Smart cooling immediately.")
+                : ("ManModeExit (" + std::to_string(config_.manModeExit) + unitStr +
+                   ") exceeded -> switching to Smart Mode immediately.");
+            AppendLog(timestampStr, reason);
             snapshot_.currentMode = FanMode::Smart;
             snapshot_.lastSmartLevel1 = -1;
             snapshot_.lastSmartLevel2 = -1;
@@ -598,8 +713,7 @@ bool SmartCurveEngine::StepCycle(const std::string& timestampStr) {
                 ok = WriteFanCommand("Manual", 0, snapshot_.manualSpeedFan1, timestampStr);
             }
             const int targetFan2 = snapshot_.manualFansLinked ? snapshot_.manualSpeedFan1 : snapshot_.manualSpeedFan2;
-            if (fanCount_ >= 2 && (!snapshot_.manualFansLinked || config_.dualFanIndependent) &&
-                static_cast<int>(snapshot_.fan2Ctrl) != targetFan2) {
+            if (fanCount_ >= 2 && static_cast<int>(snapshot_.fan2Ctrl) != targetFan2) {
                 ok = WriteFanCommand("Manual-Fan2", 1, targetFan2, timestampStr) && ok;
             }
         }
@@ -612,7 +726,7 @@ bool SmartCurveEngine::StepCycle(const std::string& timestampStr) {
         if (snapshot_.fan1Ctrl != 0x80) {
             ok = WriteFanCommand("BIOS", 0, 0x80, timestampStr);
         }
-        if (fanCount_ >= 2 && (config_.dualFanIndependent || !snapshot_.manualFansLinked) && snapshot_.fan2Ctrl != 0x80) {
+        if (fanCount_ >= 2 && snapshot_.fan2Ctrl != 0x80) {
             ok = WriteFanCommand("BIOS", 1, 0x80, timestampStr) && ok;
         }
     } else if (snapshot_.currentMode == FanMode::Smart) {
@@ -622,44 +736,41 @@ bool SmartCurveEngine::StepCycle(const std::string& timestampStr) {
                                         (snapshot_.smartProfileIndex == 0 ? config_.menuLabelSm1 : config_.menuLabelSm2) + ")");
         }
 
-        auto convertCurve = [&](const std::vector<SmartLevelPoint>& src) {
-            std::vector<SmartLevelPoint> converted;
-            converted.reserve(src.size());
-            for (const auto& pt : src) {
-                SmartLevelPoint c = pt;
-                if (config_.fahrenheit) {
-                    c.tempC = ToInternalCelsius(pt.tempC, true);
-                    c.hystUp = pt.hystUp * 5 / 9;
-                    c.hystDown = pt.hystDown * 5 / 9;
-                }
-                converted.push_back(c);
-            }
-            return converted;
-        };
-
-        const auto curve1 = convertCurve(snapshot_.smartProfileIndex == 0 ? config_.smartLevels1 : config_.smartLevels2);
-        const int cmd1 = EvaluateCurveStep(
+        const auto& curve1 = (snapshot_.smartProfileIndex == 0) ? cachedCurve1_ : cachedCurve2_;
+        int cmd1 = EvaluateCurveStep(
             snapshot_.fan1TargetTempC,
             static_cast<int>(snapshot_.fan1Ctrl),
             snapshot_.lastSmartLevel1,
             curve1,
             config_.lev64Norm,
             smartJustEntered);
+        if (snapshot_.criticalThermalEvent && (cmd1 == 0 || (cmd1 < 0 && snapshot_.fan1Ctrl == 0))) {
+            cmd1 = 0x80; // guarantee active firmware handoff if Smart curve stayed idle during critical temp
+        }
         if (cmd1 >= 0) {
             ok = WriteFanCommand("Smart", 0, cmd1, timestampStr);
         }
 
         if (fanCount_ >= 2 && config_.dualFanIndependent) {
-            const auto curve2 = convertCurve(snapshot_.smartProfileIndex == 0 ? config_.fan2SmartLevels1 : config_.fan2SmartLevels2);
-            const int cmd2 = EvaluateCurveStep(
+            const auto& curve2 = (snapshot_.smartProfileIndex == 0) ? cachedFan2Curve1_ : cachedFan2Curve2_;
+            int cmd2 = EvaluateCurveStep(
                 snapshot_.fan2TargetTempC,
                 static_cast<int>(snapshot_.fan2Ctrl),
                 snapshot_.lastSmartLevel2,
                 curve2,
                 config_.lev64Norm,
                 smartJustEntered);
+            if (snapshot_.criticalThermalEvent && (cmd2 == 0 || (cmd2 < 0 && snapshot_.fan2Ctrl == 0))) {
+                cmd2 = 0x80;
+            }
             if (cmd2 >= 0) {
                 ok = WriteFanCommand("Smart-Fan2", 1, cmd2, timestampStr) && ok;
+            }
+        } else if (fanCount_ >= 2) {
+            if (cmd1 >= 0) {
+                ok = WriteFanCommand("Smart-Fan2", 1, cmd1, timestampStr) && ok;
+            } else if (snapshot_.fan2Ctrl != snapshot_.fan1Ctrl) {
+                ok = WriteFanCommand("Smart-Fan2", 1, static_cast<int>(snapshot_.fan1Ctrl), timestampStr) && ok;
             }
         }
     }
@@ -681,7 +792,7 @@ bool SmartCurveEngine::WriteFanCommand(const std::string& source, int fanIndex, 
         if (ok) {
             if (fanIndex == 0) {
                 snapshot_.fan1Ctrl = static_cast<uint8_t>(level);
-                if (snapshot_.manualFansLinked && !config_.dualFanIndependent) {
+                if (fanCount_ < 2) {
                     snapshot_.fan2Ctrl = static_cast<uint8_t>(level);
                 }
             } else {

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <cstring>
 #include <ranges>
 
@@ -51,6 +52,56 @@ std::string ReadRegistryString(HKEY root, const wchar_t* subKey, const wchar_t* 
     RegCloseKey(hKey);
     return result;
 }
+
+struct BthFindRadioParams {
+    DWORD dwSize;
+};
+
+using BthFindFirstRadioFn = HANDLE(WINAPI*)(const BthFindRadioParams*, HANDLE*);
+using BthFindRadioCloseFn = BOOL(WINAPI*)(HANDLE);
+using BthEnableDiscoveryFn = BOOL(WINAPI*)(HANDLE, BOOL);
+using BthEnableIncomingFn = BOOL(WINAPI*)(HANDLE, BOOL);
+using BthIsConnectableFn = BOOL(WINAPI*)(HANDLE);
+
+bool ProbeFirstBluetoothRadio(bool toggleState, bool& outNewState) {
+    outNewState = false;
+    HMODULE bthMod = LoadLibraryExW(L"Bthprops.cpl", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!bthMod) {
+        return false;
+    }
+
+    auto findFirst = reinterpret_cast<BthFindFirstRadioFn>(GetProcAddress(bthMod, "BluetoothFindFirstRadio"));
+    auto findClose = reinterpret_cast<BthFindRadioCloseFn>(GetProcAddress(bthMod, "BluetoothFindRadioClose"));
+    auto enableDisc = reinterpret_cast<BthEnableDiscoveryFn>(GetProcAddress(bthMod, "BluetoothEnableDiscovery"));
+    auto enableIn = reinterpret_cast<BthEnableIncomingFn>(GetProcAddress(bthMod, "BluetoothEnableIncomingConnections"));
+    auto isConn = reinterpret_cast<BthIsConnectableFn>(GetProcAddress(bthMod, "BluetoothIsConnectable"));
+
+    bool found = false;
+    if (findFirst && findClose) {
+        BthFindRadioParams params{sizeof(BthFindRadioParams)};
+        HANDLE hRadio = nullptr;
+        HANDLE hFind = findFirst(&params, &hRadio);
+        if (hFind && hRadio) {
+            found = true;
+            const bool cur = isConn ? (isConn(hRadio) != FALSE) : true;
+            if (toggleState && enableDisc && enableIn) {
+                const BOOL next = cur ? FALSE : TRUE;
+                enableDisc(hRadio, next);
+                enableIn(hRadio, next);
+                outNewState = isConn ? (isConn(hRadio) != FALSE) : (next != FALSE);
+            } else {
+                outNewState = cur;
+            }
+            CloseHandle(hRadio);
+            findClose(hFind);
+        } else if (hFind) {
+            findClose(hFind);
+        }
+    }
+
+    FreeLibrary(bthMod);
+    return found;
+}
 #endif
 
 } // namespace
@@ -89,10 +140,8 @@ HostHardwareInfo WinAcpiWmiTransport::DetectHostHardware() {
         info.cpuArch = CpuArchitecture::IntelCore;
     }
 #else
-    info.smbiosVersion = "ThinkPad P1 Gen 7 (Preview)";
-    info.cpuBrand = "Intel Core Ultra 7";
-    info.cpuArch = CpuArchitecture::IntelCoreUltra;
-    info.isThinkPad = true;
+    // Never fabricate host hardware identity when running outside Windows.
+    info.isThinkPad = false;
 #endif
     return info;
 }
@@ -107,10 +156,15 @@ WinAcpiWmiTransport::~WinAcpiWmiTransport() {
 bool WinAcpiWmiTransport::Initialize() {
 #ifdef _WIN32
     if (initialized_) return true;
+    lastError_.clear();
+
     HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     if (hr == S_OK || hr == S_FALSE) {
         coInitialized_ = true;
     } else if (hr != RPC_E_CHANGED_MODE) {
+        char buf[96];
+        std::snprintf(buf, sizeof(buf), "COM initialization failed (0x%08lX).", static_cast<unsigned long>(hr));
+        lastError_ = buf;
         return false;
     }
 
@@ -122,6 +176,9 @@ bool WinAcpiWmiTransport::Initialize() {
         IID_IWbemLocator,
         reinterpret_cast<void**>(&locator));
     if (FAILED(hr) || !locator) {
+        char buf[96];
+        std::snprintf(buf, sizeof(buf), "IWbemLocator creation failed (0x%08lX).", static_cast<unsigned long>(hr));
+        lastError_ = buf;
         if (coInitialized_) {
             CoUninitialize();
             coInitialized_ = false;
@@ -135,6 +192,9 @@ bool WinAcpiWmiTransport::Initialize() {
     SysFreeString(ns);
 
     if (FAILED(hr) || !services) {
+        char buf[96];
+        std::snprintf(buf, sizeof(buf), "WMI ROOT\\WMI ConnectServer failed (0x%08lX).", static_cast<unsigned long>(hr));
+        lastError_ = buf;
         locator->Release();
         if (coInitialized_) {
             CoUninitialize();
@@ -155,16 +215,29 @@ bool WinAcpiWmiTransport::Initialize() {
 
     wbemLocator_ = locator;
     wbemServices_ = services;
+    bstrWql_ = SysAllocString(L"WQL");
+    bstrQuery_ = SysAllocString(L"SELECT CurrentTemperature FROM MSAcpi_ThermalZoneTemperature");
+    lastCoolingPolicy_ = 0xFFFFFFFFu;
     initialized_ = true;
+    lastError_ = "WMI ROOT\\WMI connected (no hardware EC tachometer; thermal zones only).";
     return true;
 #else
-    initialized_ = true;
-    return true;
+    lastError_ = "Windows WMI/ACPI unavailable on non-Windows host.";
+    initialized_ = false;
+    return false;
 #endif
 }
 
 void WinAcpiWmiTransport::Shutdown() {
 #ifdef _WIN32
+    if (bstrWql_) {
+        SysFreeString(bstrWql_);
+        bstrWql_ = nullptr;
+    }
+    if (bstrQuery_) {
+        SysFreeString(bstrQuery_);
+        bstrQuery_ = nullptr;
+    }
     if (wbemServices_) {
         static_cast<IWbemServices*>(wbemServices_)->Release();
         wbemServices_ = nullptr;
@@ -177,8 +250,18 @@ void WinAcpiWmiTransport::Shutdown() {
         CoUninitialize();
         coInitialized_ = false;
     }
+    lastCoolingPolicy_ = 0xFFFFFFFFu;
 #endif
     initialized_ = false;
+}
+
+bool WinAcpiWmiTransport::SupportsBluetoothControl() const {
+#ifdef _WIN32
+    bool state = false;
+    return ProbeFirstBluetoothRadio(false, state);
+#else
+    return false;
+#endif
 }
 
 bool WinAcpiWmiTransport::ReadTelemetry(EcRawState& outState) {
@@ -189,28 +272,28 @@ bool WinAcpiWmiTransport::ReadTelemetry(EcRawState& outState) {
 #ifdef _WIN32
     if (!initialized_ || !wbemServices_) {
         outState.valid = false;
+        if (lastError_.empty()) lastError_ = "WMI transport not initialized.";
         return false;
     }
 
     auto* services = static_cast<IWbemServices*>(wbemServices_);
     IEnumWbemClassObject* enumerator = nullptr;
-    BSTR lang = SysAllocString(L"WQL");
-    BSTR query = SysAllocString(L"SELECT CurrentTemperature FROM MSAcpi_ThermalZoneTemperature");
-    HRESULT hr = services->ExecQuery(
-        lang,
-        query,
-        WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
-        nullptr,
-        &enumerator);
-    SysFreeString(lang);
-    SysFreeString(query);
+    HRESULT hr = (bstrWql_ && bstrQuery_)
+        ? services->ExecQuery(
+            bstrWql_,
+            bstrQuery_,
+            WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
+            nullptr,
+            &enumerator)
+        : E_OUTOFMEMORY;
 
     int zoneIdx = 0;
     int maxZoneC = 0;
+    HRESULT enumHr = S_OK;
     if (SUCCEEDED(hr) && enumerator) {
         IWbemClassObject* obj = nullptr;
         ULONG returned = 0;
-        while (enumerator->Next(WBEM_INFINITE, 1, &obj, &returned) == S_OK && returned > 0) {
+        while ((enumHr = enumerator->Next(WBEM_INFINITE, 1, &obj, &returned)) == S_OK && returned > 0) {
             VARIANT vtProp;
             VariantInit(&vtProp);
             if (SUCCEEDED(obj->Get(L"CurrentTemperature", 0, &vtProp, nullptr, nullptr))) {
@@ -236,6 +319,20 @@ bool WinAcpiWmiTransport::ReadTelemetry(EcRawState& outState) {
     // MSAcpi_ThermalZoneTemperature requires elevation) the read is reported invalid so the
     // engine's MaxReadErrors fail-safe hands the fan back to BIOS 0x80 control.
     if (zoneIdx == 0) {
+        if (hr == static_cast<HRESULT>(0x80041003L) || enumHr == static_cast<HRESULT>(0x80041003L)) {
+            lastError_ = "WMI MSAcpi_ThermalZoneTemperature access denied (Administrator elevation required).";
+        } else if (FAILED(hr)) {
+            char buf[96];
+            std::snprintf(buf, sizeof(buf), "WMI ExecQuery failed (0x%08lX).", static_cast<unsigned long>(hr));
+            lastError_ = buf;
+        } else if (FAILED(enumHr)) {
+            char buf[96];
+            std::snprintf(buf, sizeof(buf), "WMI thermal zone enumeration failed (0x%08lX; run as Administrator).",
+                          static_cast<unsigned long>(enumHr));
+            lastError_ = buf;
+        } else {
+            lastError_ = "No active ACPI thermal zones returned (0x80041003 / elevation or firmware limit).";
+        }
         outState.valid = false;
         return false;
     }
@@ -246,12 +343,14 @@ bool WinAcpiWmiTransport::ReadTelemetry(EcRawState& outState) {
     outState.fan2Rpm = 0;
     outState.rpmValid = false;
     (void)maxZoneC;
+    lastError_ = "WMI/ACPI reading " + std::to_string(zoneIdx) + " thermal zone(s); fan tachometer N/A.";
     outState.valid = true;
     return true;
 #else
-    outState.rawSensors[0] = 48;
-    outState.valid = true;
-    return true;
+    // Never fabricate telemetry on non-Windows hosts.
+    outState.valid = false;
+    lastError_ = "Windows WMI/ACPI unavailable on non-Windows host.";
+    return false;
 #endif
 }
 
@@ -267,31 +366,42 @@ bool WinAcpiWmiTransport::WriteFanLevel(int fanIndex, int level) {
 
 #ifdef _WIN32
     // Map high-level cooling intent to Windows Active Power Scheme cooling policy (HVCI-safe)
-    GUID* activePolicy = nullptr;
-    if (PowerGetActiveScheme(nullptr, &activePolicy) == ERROR_SUCCESS && activePolicy) {
-        const DWORD coolingPolicy = (level == 0) ? 0 : 1; // 0 = Passive, 1 = Active
-        PowerWriteACValueIndex(
-            nullptr,
-            activePolicy,
-            &GUID_PROCESSOR_SETTINGS_SUBGROUP,
-            &GUID_SYSTEM_COOLING_POLICY,
-            coolingPolicy);
-        PowerWriteDCValueIndex(
-            nullptr,
-            activePolicy,
-            &GUID_PROCESSOR_SETTINGS_SUBGROUP,
-            &GUID_SYSTEM_COOLING_POLICY,
-            coolingPolicy);
-        PowerSetActiveScheme(nullptr, activePolicy);
-        LocalFree(activePolicy);
+    const DWORD coolingPolicy = (level == 0) ? 0u : 1u; // 0 = Passive, 1 = Active
+    if (coolingPolicy != lastCoolingPolicy_) {
+        GUID* activePolicy = nullptr;
+        if (PowerGetActiveScheme(nullptr, &activePolicy) == ERROR_SUCCESS && activePolicy) {
+            PowerWriteACValueIndex(
+                nullptr,
+                activePolicy,
+                &GUID_PROCESSOR_SETTINGS_SUBGROUP,
+                &GUID_SYSTEM_COOLING_POLICY,
+                coolingPolicy);
+            PowerWriteDCValueIndex(
+                nullptr,
+                activePolicy,
+                &GUID_PROCESSOR_SETTINGS_SUBGROUP,
+                &GUID_SYSTEM_COOLING_POLICY,
+                coolingPolicy);
+            PowerSetActiveScheme(nullptr, activePolicy);
+            LocalFree(activePolicy);
+            lastCoolingPolicy_ = coolingPolicy;
+        }
     }
 #endif
     return true;
 }
 
 bool WinAcpiWmiTransport::ToggleBluetooth(bool /*edr*/) {
-    btState_ = !btState_;
-    return btState_;
+#ifdef _WIN32
+    bool nextState = false;
+    if (!ProbeFirstBluetoothRadio(true, nextState)) {
+        lastError_ = "No local Bluetooth radio available via Bthprops.cpl.";
+        return false;
+    }
+    return nextState;
+#else
+    return false;
+#endif
 }
 
 } // namespace tpfan

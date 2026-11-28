@@ -28,6 +28,8 @@ public:
     std::string Name() const override { return "Native Windows WMI/ACPI (Zero-Driver, HVCI-Safe)"; }
     TransportTier Tier() const override { return TransportTier::NativeWmiAcpi; }
     bool SupportsRawEcWrite() const override { return false; }
+    bool SupportsBluetoothControl() const override;
+    std::string LastErrorDetail() const override { return lastError_; }
 
     bool ReadTelemetry(EcRawState& outState) override;
     bool WriteFanLevel(int fanIndex, int level) override;
@@ -38,10 +40,13 @@ private:
     bool initialized_ = false;
     uint8_t requestedFan1Ctrl_ = 0x80;
     uint8_t requestedFan2Ctrl_ = 0x80;
-    bool btState_ = false;
+    std::string lastError_;
 #ifdef _WIN32
     void* wbemLocator_ = nullptr;
     void* wbemServices_ = nullptr;
+    wchar_t* bstrWql_ = nullptr;
+    wchar_t* bstrQuery_ = nullptr;
+    uint32_t lastCoolingPolicy_ = 0xFFFFFFFFu;
     bool coInitialized_ = false;
 #endif
 };

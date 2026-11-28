@@ -40,7 +40,8 @@
 *Debug/
 *release/
 
-# Build trees
+# Build & Release packaging trees
 build/
 bin/
 obj/
+dist/

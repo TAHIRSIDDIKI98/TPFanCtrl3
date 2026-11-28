@@ -39,7 +39,15 @@ void FileLogger::RotateIfOversized(const std::string& path) {
     if (!ec && sz >= maxLogBytes_) {
         const std::string backup = path + ".bak";
         fs::remove(backup, ec);
+        ec.clear();
         fs::rename(path, backup, ec);
+        if (ec) {
+            ec.clear();
+            fs::copy_file(path, backup, fs::copy_options::overwrite_existing, ec);
+            if (!ec) {
+                fs::resize_file(path, 0, ec);
+            }
+        }
     }
 }
 

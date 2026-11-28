@@ -1,23 +1,26 @@
 #include "IniConfig.hpp"
+#include "EcMemoryMap.hpp"
 #include "ModelDatabase.hpp"
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <optional>
 #include <ranges>
 #include <sstream>
+#include <string_view>
 
 namespace tpfan {
 
 namespace {
 
-std::string Trim(const std::string& s) {
+std::string Trim(std::string_view s) {
     size_t start = 0;
     while (start < s.size() && std::isspace(static_cast<unsigned char>(s[start]))) ++start;
     size_t end = s.size();
     while (end > start && std::isspace(static_cast<unsigned char>(s[end - 1]))) --end;
-    return s.substr(start, end - start);
+    return std::string(s.substr(start, end - start));
 }
 
 std::string ToLower(std::string s) {
@@ -27,12 +30,35 @@ std::string ToLower(std::string s) {
     return s;
 }
 
+std::optional<int> ParseStrictInt(std::string_view s) {
+    size_t start = 0;
+    while (start < s.size() && std::isspace(static_cast<unsigned char>(s[start]))) ++start;
+    size_t end = s.size();
+    while (end > start && std::isspace(static_cast<unsigned char>(s[end - 1]))) --end;
+    if (start >= end) return std::nullopt;
+
+    int v = 0;
+    const char* pStart = s.data() + start;
+    const char* pEnd = s.data() + end;
+    const auto [ptr, ec] = std::from_chars(pStart, pEnd, v, 10);
+    if (ec != std::errc{} || ptr != pEnd) return std::nullopt;
+    return v;
+}
+
 std::vector<int> ParseIntList(const std::string& s) {
     std::vector<int> out;
-    std::istringstream iss(s);
-    int v = 0;
-    while (iss >> v) {
-        out.push_back(v);
+    size_t i = 0;
+    while (i < s.size()) {
+        while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+        if (i >= s.size()) break;
+        size_t j = i;
+        while (j < s.size() && !std::isspace(static_cast<unsigned char>(s[j]))) ++j;
+        const auto parsed = ParseStrictInt(std::string_view(s).substr(i, j - i));
+        if (!parsed.has_value()) {
+            return {};
+        }
+        out.push_back(*parsed);
+        i = j;
     }
     return out;
 }
@@ -264,11 +290,7 @@ AppConfig IniConfig::Parse(const std::string& iniText) {
         const std::string valLower = ToLower(val);
 
         auto safeInt = [&](int fallback) {
-            try {
-                return std::stoi(val);
-            } catch (...) {
-                return fallback;
-            }
+            return ParseStrictInt(val).value_or(fallback);
         };
 
         if (keyLower == "active") cfg.activeMode = safeInt(2);
@@ -286,9 +308,9 @@ AppConfig IniConfig::Parse(const std::string& iniText) {
         else if (keyLower == "noextsensor") cfg.noExtSensor = safeInt(0) != 0;
         else if (keyLower == "startminimized") cfg.startMinimized = safeInt(0) != 0;
         else if (keyLower == "iconcycle") cfg.iconCycleSeconds = std::clamp(safeInt(1), 1, 60);
-        else if (keyLower == "reiccycle") cfg.reIcCycleSeconds = std::max(0, safeInt(0));
+        else if (keyLower == "reiccycle") cfg.reIcCycleSeconds = std::clamp(safeInt(0), 0, 86400);
         else if (keyLower == "showtempicon") cfg.showTempIcon = safeInt(1) != 0;
-        else if (keyLower == "maxreaderrors") cfg.maxReadErrors = std::max(1, safeInt(10));
+        else if (keyLower == "maxreaderrors") cfg.maxReadErrors = std::clamp(safeInt(10), 1, 100);
         else if (keyLower == "log2file") cfg.log2File = safeInt(0) != 0;
         else if (keyLower == "log2csv") cfg.log2Csv = safeInt(0) != 0;
         else if (keyLower == "showbiasedtemps") cfg.showBiasedTemps = safeInt(1) != 0;
@@ -318,15 +340,17 @@ AppConfig IniConfig::Parse(const std::string& iniText) {
         } else if (keyLower == "fan2level2") {
             if (!ParseIntList(val).empty()) cfg.fan2SmartLevels2.push_back(ParseLevelLine(val));
         } else if (keyLower.starts_with("sensorname")) {
-            try {
-                int idx = std::stoi(keyLower.substr(10)) - 1;
+            const auto parsedIdx = ParseStrictInt(std::string_view(keyLower).substr(10));
+            if (parsedIdx.has_value()) {
+                const int idx = *parsedIdx - 1;
                 if (idx >= 0 && idx < 12 && !val.empty()) {
                     cfg.sensorNames[static_cast<size_t>(idx)] = val.substr(0, 3);
                 }
-            } catch (...) {}
+            }
         } else if (keyLower.starts_with("sensoroffset")) {
-            try {
-                int idx = std::stoi(keyLower.substr(12)) - 1;
+            const auto parsedIdx = ParseStrictInt(std::string_view(keyLower).substr(12));
+            if (parsedIdx.has_value()) {
+                const int idx = *parsedIdx - 1;
                 auto nums = ParseIntList(val);
                 if (idx >= 0 && idx < 12 && !nums.empty()) {
                     cfg.sensorOffsets[static_cast<size_t>(idx)] = {
@@ -335,15 +359,15 @@ AppConfig IniConfig::Parse(const std::string& iniText) {
                         nums.size() >= 3 ? nums[2] : -1
                     };
                 }
-            } catch (...) {}
+            }
         } else if (keyLower == "modelprofile") {
             if (!val.empty()) cfg.modelProfileId = val;
         } else if (keyLower == "dualfanindependent") {
             cfg.dualFanIndependent = safeInt(0) != 0;
         } else if (keyLower == "fan1sensorsource") {
-            if (valLower == "cpu" || valLower == "max") cfg.fan1SensorSource = valLower;
+            if (valLower == "cpu" || valLower == "gpu" || valLower == "max") cfg.fan1SensorSource = valLower;
         } else if (keyLower == "fan2sensorsource") {
-            if (valLower == "gpu" || valLower == "max") cfg.fan2SensorSource = valLower;
+            if (valLower == "cpu" || valLower == "gpu" || valLower == "max") cfg.fan2SensorSource = valLower;
         } else if (keyLower == "thermalprofile") {
             if (valLower == "whisper") cfg.thermalProfile = ThermalProfileKind::Whisper;
             else if (valLower == "performance") cfg.thermalProfile = ThermalProfileKind::Performance;
@@ -580,6 +604,7 @@ ValidationReport IniConfig::Validate(const AppConfig& config, const ThinkPadMode
 
     if (config.dualFanIndependent) {
         ValidateCurve(config.fan2SmartLevels1, "Fan 2 Smart Curve", config.lev64Norm, config.fahrenheit, report);
+        ValidateCurve(config.fan2SmartLevels2, "Fan 2 Smart Mode 2", config.lev64Norm, config.fahrenheit, report);
     }
 
     if (model) {
@@ -652,6 +677,175 @@ void IniConfig::ConvertTemperatureUnit(AppConfig& config, bool toFahrenheit) {
     convCurve(config.fan2SmartLevels1);
     convCurve(config.fan2SmartLevels2);
     config.fahrenheit = toFahrenheit;
+}
+
+void IniConfig::SanitizeCurve(std::vector<SmartLevelPoint>& curve, bool fahrenheit) {
+    if (curve.empty()) {
+        curve = fahrenheit
+            ? std::vector<SmartLevelPoint>{{118, 0, 0, 0}, {140, 2, 0, 5}, {167, 5, 0, 5}, {198, 128, 0, 0}}
+            : std::vector<SmartLevelPoint>{{48, 0, 0, 0}, {60, 2, 0, 3}, {75, 5, 0, 3}, {92, 128, 0, 0}};
+        return;
+    }
+
+    const int minTemp = fahrenheit ? 86 : 30;
+    const int maxTemp = fahrenheit ? 221 : 105;
+
+    for (auto& pt : curve) {
+        pt.tempC = std::clamp(pt.tempC, minTemp, maxTemp);
+        pt.fanLevel = SnapToDiscreteFanStop(pt.fanLevel);
+        pt.hystUp = std::clamp(pt.hystUp, 0, 15);
+        pt.hystDown = std::clamp(pt.hystDown, 0, 15);
+    }
+
+    std::ranges::stable_sort(curve, [](const SmartLevelPoint& a, const SmartLevelPoint& b) {
+        if (a.tempC != b.tempC) return a.tempC < b.tempC;
+        return a.fanLevel < b.fanLevel;
+    });
+
+    for (size_t i = 1; i < curve.size(); ++i) {
+        if (curve[i].tempC <= curve[i - 1].tempC) {
+            curve[i].tempC = std::min(maxTemp, curve[i - 1].tempC + 1);
+        }
+    }
+    // If upper end compressed against maxTemp, walk backward to guarantee strict monotonicity
+    for (size_t i = curve.size(); i-- > 1;) {
+        if (curve[i - 1].tempC >= curve[i].tempC) {
+            curve[i - 1].tempC = std::max(minTemp, curve[i].tempC - 1);
+        }
+    }
+    // Deduplicate any remaining ties if input had more points than distinct integer degrees
+    std::vector<SmartLevelPoint> dedup;
+    dedup.reserve(curve.size());
+    for (const auto& pt : curve) {
+        if (!dedup.empty() && pt.tempC <= dedup.back().tempC) {
+            dedup.back() = pt;
+        } else {
+            dedup.push_back(pt);
+        }
+    }
+    curve = std::move(dedup);
+}
+
+bool IniConfig::AutoFix(AppConfig& config, const ThinkPadModelProfile* model, const std::string& issueCode) {
+    const bool fixAll = issueCode.empty();
+    bool changed = false;
+
+    auto match = [&](const char* code) {
+        return fixAll || issueCode == code;
+    };
+
+    if (match("CYCLE_OUT_OF_RANGE")) {
+        const int next = std::clamp(config.cycleSeconds, 1, 60);
+        if (next != config.cycleSeconds) { config.cycleSeconds = next; changed = true; }
+    }
+    if (match("ACTIVE_MODE_INVALID")) {
+        if (config.activeMode < 0 || config.activeMode > 3) { config.activeMode = 2; changed = true; }
+    }
+    if (match("MAN_EXIT_BOUNDS")) {
+        const int lo = config.fahrenheit ? 140 : 60;
+        const int hi = config.fahrenheit ? 194 : 90;
+        const int clamped = std::clamp(config.manModeExit, lo, hi);
+        if (clamped != config.manModeExit) { config.manModeExit = clamped; changed = true; }
+    }
+    if (match("CRITICAL_TEMP_BOUNDS")) {
+        const int lo = config.fahrenheit ? 176 : 80;
+        const int hi = config.fahrenheit ? 216 : 102;
+        const int clamped = std::clamp(config.criticalTempC, lo, hi);
+        if (clamped != config.criticalTempC) { config.criticalTempC = clamped; changed = true; }
+    }
+    if (match("CRITICAL_SENSOR_IGNORED")) {
+        std::vector<std::string> keep;
+        std::stringstream ss(config.ignoreSensors);
+        std::string tok;
+        while (std::getline(ss, tok, ',')) {
+            std::string t = ToLower(Trim(tok));
+            if (t.empty() || t == "cpu" || t == "gpu") {
+                if (t == "cpu" || t == "gpu") changed = true;
+                continue;
+            }
+            keep.push_back(std::move(t));
+        }
+        std::string rebuilt;
+        for (size_t i = 0; i < keep.size(); ++i) {
+            if (i > 0) rebuilt += ",";
+            rebuilt += keep[i];
+        }
+        if (rebuilt != config.ignoreSensors) {
+            config.ignoreSensors = std::move(rebuilt);
+            changed = true;
+        }
+    }
+    if (match("ICON_LEVELS_ORDER")) {
+        const std::array<int, 3> def = config.fahrenheit ? std::array<int, 3>{149, 167, 176}
+                                                         : std::array<int, 3>{65, 75, 80};
+        if (!(config.iconLevels[0] < config.iconLevels[1] && config.iconLevels[1] < config.iconLevels[2])) {
+            config.iconLevels = def;
+            changed = true;
+        }
+    }
+    if (match("LEV64_PULSING_RISK")) {
+        if (!config.lev64Norm) {
+            config.lev64Norm = true;
+            changed = true;
+        }
+    }
+    if (match("UNIFIED_EC_HARDWARE")) {
+        if (model && !model->independentDualFanControl && config.dualFanIndependent) {
+            config.dualFanIndependent = false;
+            changed = true;
+        }
+    }
+    if (match("ARM64_NO_X86_EC_IO")) {
+        if (model && model->cpuArch == CpuArchitecture::SnapdragonX &&
+            config.transportPreference == TransportTier::DirectEc) {
+            config.transportPreference = TransportTier::NativeWmiAcpi;
+            changed = true;
+        }
+    }
+
+    auto fixCurve = [&](std::vector<SmartLevelPoint>& curve) {
+        const auto before = curve;
+        if (match("CURVE_EMPTY") || match("NON_MONOTONIC_TEMP") ||
+            match("INVALID_FAN_LEVEL") || match("NEGATIVE_HYSTERESIS")) {
+            SanitizeCurve(curve, config.fahrenheit);
+        }
+        if (match("NO_FAN_OFF_STEP") && !curve.empty()) {
+            const bool hasZero = std::ranges::any_of(curve, [](const SmartLevelPoint& p) { return p.fanLevel == 0; });
+            if (!hasZero) {
+                const int offT = std::min(curve.front().tempC - 2, config.fahrenheit ? 118 : 48);
+                curve.insert(curve.begin(), {std::max(config.fahrenheit ? 86 : 30, offT), 0, 0, 0});
+                SanitizeCurve(curve, config.fahrenheit);
+            }
+        }
+        if (match("NO_BIOS_FALLBACK_STEP") && !curve.empty()) {
+            const bool hasBios = std::ranges::any_of(curve, [](const SmartLevelPoint& p) { return p.fanLevel == 128; });
+            if (!hasBios) {
+                const int biosT = std::max(curve.back().tempC + 2, config.fahrenheit ? 198 : 92);
+                curve.push_back({std::min(config.fahrenheit ? 221 : 105, biosT), 128, 0, 0});
+                SanitizeCurve(curve, config.fahrenheit);
+            }
+        }
+        if (before.size() != curve.size()) {
+            changed = true;
+            return;
+        }
+        for (size_t i = 0; i < before.size(); ++i) {
+            if (before[i].tempC != curve[i].tempC || before[i].fanLevel != curve[i].fanLevel ||
+                before[i].hystUp != curve[i].hystUp || before[i].hystDown != curve[i].hystDown) {
+                changed = true;
+                break;
+            }
+        }
+    };
+
+    fixCurve(config.smartLevels1);
+    fixCurve(config.smartLevels2);
+    if (config.dualFanIndependent) {
+        fixCurve(config.fan2SmartLevels1);
+        fixCurve(config.fan2SmartLevels2);
+    }
+
+    return changed;
 }
 
 } // namespace tpfan

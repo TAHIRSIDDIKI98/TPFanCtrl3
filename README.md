@@ -141,6 +141,21 @@ cmake --build --preset x64-release
 ctest --test-dir build/x64 -C Release --output-on-failure
 ```
 
+### Release Candidate (`.exe`) Packaging & Windows Installation
+End users on Windows 10/11 need the compiled standalone **`TPFanCtrl3.exe`** (built with MSVC `/MT` static CRT on Windows). After resolving the open T14 Gen 1 hardware checks (`O-1`..`O-3`, `O-7`) in `docs/SESSION_LOG_V3_WINDOWS_MSVC_T14GEN1.md`, generate a verified Release Candidate ZIP + SHA-256 checksum bundle on Windows:
+
+```powershell
+# Builds Release TPFanCtrl3.exe, runs ctest, verifies /MT via dumpbin, and writes dist\TPFanCtrl3-v3.0.0-rc1-win-x64.zip
+powershell -ExecutionPolicy Bypass -File .\packaging\Build-ReleaseCandidate.ps1 -Version "3.0.0-rc1" -Arch x64
+```
+
+Users can either run **`TPFanCtrl3.exe`** portably (**Run as administrator**), or install it cleanly to `C:\Program Files\TPFanCtrl3\` (Start Menu shortcut + optional Session-0 service):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\Install-TPFanCtrl3.ps1 -InstallService
+powershell -ExecutionPolicy Bypass -File .\Uninstall-TPFanCtrl3.ps1
+```
+
 ### Windows 11 & ThinkPad T14 Gen 1 Validation Docs
 - [MASTERPROMPT.md](MASTERPROMPT.md) — Step-by-step Windows 11 handover constitution & 7-phase checklist
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Complete codebase, EC register map & Direct2D shader blueprint

@@ -10,7 +10,9 @@
 #include "../src/core/IniConfig.hpp"
 #include "../src/core/ModelDatabase.hpp"
 #include "../src/core/SmartCurveEngine.hpp"
+#include "../src/hal/DynamicEcPortTransport.hpp"
 #include "../src/hal/VirtualEcTransport.hpp"
+#include "../src/hal/WinAcpiWmiTransport.hpp"
 
 #include <cassert>
 #include <filesystem>
@@ -734,6 +736,386 @@ void TestTransientEcContentionGraceAndFrameBudget() {
     assert(fbm.Stats().droppedFrames == 0);
 }
 
+void TestManualCriticalEscalationCurveSanitizeAndAutoFix() {
+    const auto* t14 = ModelDatabase::FindById("t14-t14s-gen1-4-intel");
+    const auto* p1 = ModelDatabase::FindById("p1-gen7-9-ultra");
+    const auto* arm = ModelDatabase::FindById("t14s-gen6-snapdragon");
+    assert(t14 && p1 && arm);
+
+    // 1. Symmetric temperature conversion & rounding consistency
+    for (int c = 35; c <= 105; ++c) {
+        const int f = FromInternalCelsius(c, true);
+        const int backC = ToInternalCelsius(f, true);
+        assert(backC == c);
+    }
+    assert(ToInternalDeltaC(4, true) == 2);
+    assert(ToInternalDeltaC(0, true) == 0);
+
+    // 2. SanitizeCurve: sorts out-of-order steps, snaps fan stops, deduplicates temps, clamps hysteresis
+    std::vector<SmartLevelPoint> dirty = {
+        {85, 55, -2, 4},
+        {60, 2, 1, 1},
+        {60, 4, 2, 2},
+        {150, 9, 0, -5},
+        {10, 0, 0, 0}
+    };
+    IniConfig::SanitizeCurve(dirty, false);
+    assert(dirty.size() >= 4);
+    for (size_t i = 0; i < dirty.size(); ++i) {
+        assert(dirty[i].tempC >= 30 && dirty[i].tempC <= 105);
+        assert(dirty[i].hystUp >= 0 && dirty[i].hystDown >= 0);
+        assert(SnapToDiscreteFanStop(dirty[i].fanLevel) == dirty[i].fanLevel);
+        if (i > 0) {
+            assert(dirty[i].tempC > dirty[i - 1].tempC);
+        }
+    }
+
+    // 3. AutoFix repairs all critical and warning codes cleanly
+    AppConfig broken = IniConfig::CreateDefault();
+    broken.cycleSeconds = 120;
+    broken.activeMode = 9;
+    broken.manModeExit = 200;
+    broken.criticalTempC = 25;
+    broken.iconLevels = {80, 60, 50};
+    broken.ignoreSensors = "cpu,gpu,no5";
+    broken.lev64Norm = false;
+    broken.smartLevels1 = {{75, 55, -1, 0}, {60, 2, 0, 0}};
+    broken.dualFanIndependent = true;
+    broken.transportPreference = TransportTier::DirectEc;
+
+    assert(IniConfig::AutoFix(broken, arm, ""));
+    const auto armRep = IniConfig::Validate(broken, arm);
+    assert(armRep.valid);
+    assert(armRep.errorCount == 0);
+    assert(!broken.dualFanIndependent);
+    assert(broken.transportPreference == TransportTier::NativeWmiAcpi);
+
+    // 4. CriticalTemp escalation over Manual Mode even if ManModeExit > CriticalTempC
+    class ProbeTransport final : public IEcTransport {
+    public:
+        int cpuC = 50;
+        int gpuC = 45;
+        uint8_t writtenLevel = 0;
+        bool Initialize() override { return true; }
+        void Shutdown() override {}
+        std::string Name() const override { return "ProbeTest"; }
+        TransportTier Tier() const override { return TransportTier::VirtualDryRun; }
+        bool SupportsRawEcWrite() const override { return false; }
+        bool ReadTelemetry(EcRawState& outState) override {
+            outState = EcRawState{};
+            outState.rawSensors[0] = cpuC;
+            outState.rawSensors[3] = gpuC;
+            outState.fan1Ctrl = writtenLevel;
+            outState.fan2Ctrl = writtenLevel;
+            outState.fan1Rpm = 2800;
+            outState.fan2Rpm = 2800;
+            outState.rpmValid = true;
+            outState.valid = true;
+            return true;
+        }
+        bool WriteFanLevel(int, int level) override {
+            writtenLevel = static_cast<uint8_t>(level);
+            return true;
+        }
+        bool ToggleBluetooth(bool) override { return false; }
+    };
+
+    AppConfig safetyCfg = IniConfig::CreateDefault();
+    ModelDatabase::ApplyModelPreset(safetyCfg, *p1, ThermalProfileKind::Balanced);
+    safetyCfg.criticalTempC = 82;
+    safetyCfg.manModeExit = 95; // intentionally higher than criticalTempC
+    safetyCfg.ignoreSensors = "no5";
+
+    auto probeTr = std::make_shared<ProbeTransport>();
+    SmartCurveEngine safetyEng(safetyCfg, probeTr);
+    safetyEng.SetFanCount(2);
+    safetyEng.SetMode(FanMode::Manual);
+    safetyEng.SetFanManualLevel(0, 0);
+    safetyEng.StepCycle("11/27/2026 08:00:00");
+    assert(safetyEng.Snapshot().currentMode == FanMode::Manual);
+    assert(probeTr->writtenLevel == 0);
+
+    // Reaching criticalTempC (84 >= 82) MUST escalate out of Manual mode even when 84 < manModeExit (95)
+    probeTr->cpuC = 84;
+    safetyEng.StepCycle("11/27/2026 08:00:02");
+    assert(safetyEng.Snapshot().criticalThermalEvent);
+    assert(safetyEng.Snapshot().currentMode == FanMode::Smart);
+    assert(probeTr->writtenLevel >= 5);
+
+    // 5. SetFanSensorSource picks cpu or gpu cleanly and falls back when ignored
+    probeTr->cpuC = 52;
+    probeTr->gpuC = 71;
+    safetyEng.SetFanSensorSource(0, "gpu");
+    safetyEng.StepCycle("11/27/2026 08:00:04");
+    assert(safetyEng.Snapshot().fan1TargetTempC == 71);
+    safetyEng.SetFanSensorSource(0, "cpu");
+    safetyEng.StepCycle("11/27/2026 08:00:06");
+    assert(safetyEng.Snapshot().fan1TargetTempC == 52);
+    safetyEng.SetFanSensorSource(0, "max");
+    safetyEng.StepCycle("11/27/2026 08:00:08");
+    assert(safetyEng.Snapshot().fan1TargetTempC == 71);
+}
+
+void TestProductionGuardsPassiveModeAndTransportMetadata() {
+    const auto* t14 = ModelDatabase::FindById("t14-t14s-gen1-4-intel");
+    assert(t14 != nullptr);
+
+    // 1. Non-Windows/headless SMBIOS & WMI transport never fabricates telemetry or fake ThinkPad identity
+#ifndef _WIN32
+    const auto host = WinAcpiWmiTransport::DetectHostHardware();
+    assert(!host.isThinkPad);
+    assert(host.smbiosVersion.empty());
+
+    WinAcpiWmiTransport wmi(*t14);
+    assert(!wmi.Initialize());
+    EcRawState raw{};
+    assert(!wmi.ReadTelemetry(raw));
+    assert(!raw.valid);
+    assert(!wmi.SupportsBluetoothControl());
+    assert(!wmi.LastErrorDetail().empty());
+
+    DynamicEcPortTransport ec(*t14);
+    assert(!ec.Initialize());
+    assert(!ec.SupportsBluetoothControl());
+    assert(ec.ActualCtrlPort() == 0);
+    assert(ec.ActualDataPort() == 0);
+    assert(!ec.LastErrorDetail().empty());
+#endif
+
+    // 2. Active=0 starts in passive monitor mode (blocks EC fan writes), explicit user action promotes ActiveMode
+    class WriteTrackingTransport final : public IEcTransport {
+    public:
+        int writeCount = 0;
+        int lastLevel = 0x80;
+        bool Initialize() override { return true; }
+        void Shutdown() override {}
+        std::string Name() const override { return "WriteTracker"; }
+        TransportTier Tier() const override { return TransportTier::VirtualDryRun; }
+        bool SupportsRawEcWrite() const override { return false; }
+        bool SupportsBluetoothControl() const override { return false; }
+        std::string LastErrorDetail() const override { return "No EC Bluetooth register"; }
+        bool ReadTelemetry(EcRawState& outState) override {
+            outState = EcRawState{};
+            outState.rawSensors[0] = 75;
+            outState.fan1Ctrl = static_cast<uint8_t>(lastLevel);
+            outState.fan1Rpm = 3200;
+            outState.rpmValid = true;
+            outState.valid = true;
+            return true;
+        }
+        bool WriteFanLevel(int, int level) override {
+            ++writeCount;
+            lastLevel = level;
+            return true;
+        }
+        bool ToggleBluetooth(bool) override { return false; }
+    };
+
+    AppConfig passiveCfg = IniConfig::CreateDefault();
+    ModelDatabase::ApplyModelPreset(passiveCfg, *t14, ThermalProfileKind::Balanced);
+    passiveCfg.activeMode = 0;
+
+    auto tr = std::make_shared<WriteTrackingTransport>();
+    SmartCurveEngine passiveEng(passiveCfg, tr);
+    passiveEng.SetFanCount(1);
+    passiveEng.SetHostStatus(true, false, true);
+    assert(passiveEng.Snapshot().isElevated);
+    assert(!passiveEng.Snapshot().serviceInstalled);
+    assert(passiveEng.Snapshot().serviceRunning);
+    assert(!passiveEng.Snapshot().bluetoothSupported);
+    assert(passiveEng.Snapshot().lastHardwareDetail == "No EC Bluetooth register");
+
+    passiveEng.StepCycle("11/27/2026 09:00:00");
+    assert(tr->writeCount == 0);
+
+    // ToggleBluetooth on unsupported transport refuses cleanly without faking Bluetooth state
+    passiveEng.ToggleBluetooth();
+    assert(!passiveEng.Snapshot().bluetoothEnabled);
+
+    // Explicit user SetMode promotes ActiveMode from 0 -> 2 and enables fan writes
+    passiveEng.SetMode(FanMode::Smart);
+    assert(passiveEng.Config().activeMode == 2);
+    passiveEng.StepCycle("11/27/2026 09:00:02");
+    assert(tr->writeCount >= 1);
+}
+
+void TestAuditBugFixesAndRegressions() {
+    // 1. Strict INI parsing & clamping
+    const std::string dirtyIni =
+        "MaxReadErrors=9999\n"
+        "ReIcCycle=999999\n"
+        "Level=42 foo 3\n"
+        "SensorName5abc=BAD\n"
+        "SensorOffset1abc=5\n";
+    const AppConfig parsed = IniConfig::Parse(dirtyIni);
+    assert(parsed.maxReadErrors == 100);
+    assert(parsed.reIcCycleSeconds == 86400);
+    assert(parsed.smartLevels1.size() == 5);
+    assert(parsed.smartLevels1.front().tempC == 50); // fallback curve used instead of malformed "42 foo 3"
+    assert(parsed.sensorNames[4] != "BAD");
+    assert(parsed.sensorOffsets[0].offs == 0);
+
+    // 2. SanitizeCurve with >80 points across [30, 105] guarantees strict monotonicity & bounds
+    std::vector<SmartLevelPoint> crowded;
+    for (int i = 0; i < 95; ++i) {
+        crowded.push_back({120 - (i % 90), (i % 8), 2, 3});
+    }
+    IniConfig::SanitizeCurve(crowded, false);
+    assert(!crowded.empty());
+    assert(crowded.size() <= 76);
+    for (size_t i = 0; i < crowded.size(); ++i) {
+        assert(crowded[i].tempC >= 30 && crowded[i].tempC <= 105);
+        if (i > 0) {
+            assert(crowded[i].tempC > crowded[i - 1].tempC);
+        }
+    }
+
+    // 3. Validate checks fan2SmartLevels2 when dualFanIndependent == true
+    const auto* p1 = ModelDatabase::FindById("p1-gen7-9-ultra");
+    assert(p1 != nullptr);
+    AppConfig fan2Bad = IniConfig::CreateDefault();
+    ModelDatabase::ApplyModelPreset(fan2Bad, *p1, ThermalProfileKind::Balanced);
+    fan2Bad.dualFanIndependent = true;
+    fan2Bad.fan2SmartLevels2 = {{80, 5, 0, 0}, {65, 2, 0, 0}}; // non-monotonic Fan 2 Smart Mode 2
+    const auto fan2Rep = IniConfig::Validate(fan2Bad, p1);
+    assert(!fan2Rep.valid);
+    assert(fan2Rep.errorCount >= 1);
+
+    // 4. SmartCurveEngine: AdjustSensorOffset logs " F" in Fahrenheit, biasedTempC clamps >= 1,
+    //    and linked/safety writes propagate to fanIndex == 1 on dual-fan hardware without duplicate BIOS logs
+    class DualFanRecorderTransport final : public IEcTransport {
+    public:
+        int tempC = 72;
+        bool failRead = false;
+        std::array<uint8_t, 2> fanCtrl{0x80, 0x80};
+        std::vector<std::pair<int, int>> writes;
+
+        bool Initialize() override { return true; }
+        void Shutdown() override {}
+        std::string Name() const override { return "DualFanRecorder"; }
+        TransportTier Tier() const override { return TransportTier::VirtualDryRun; }
+        bool SupportsRawEcWrite() const override { return true; }
+        bool ReadTelemetry(EcRawState& outState) override {
+            if (failRead) {
+                outState = EcRawState{};
+                return false;
+            }
+            outState = EcRawState{};
+            outState.rawSensors[0] = tempC;
+            outState.fan1Ctrl = fanCtrl[0];
+            outState.fan2Ctrl = fanCtrl[1];
+            outState.fan1Rpm = fanCtrl[0] == 0 ? 0 : 3200;
+            outState.fan2Rpm = fanCtrl[1] == 0 ? 0 : 3200;
+            outState.rpmValid = true;
+            outState.valid = true;
+            return true;
+        }
+        bool WriteFanLevel(int fanIndex, int level) override {
+            writes.emplace_back(fanIndex, level);
+            if (fanIndex == 0 || fanIndex == 1) {
+                fanCtrl[static_cast<size_t>(fanIndex)] = static_cast<uint8_t>(level);
+            }
+            return true;
+        }
+        bool ToggleBluetooth(bool) override { return false; }
+    };
+
+    AppConfig dualCfg = IniConfig::CreateDefault();
+    ModelDatabase::ApplyModelPreset(dualCfg, *p1, ThermalProfileKind::Balanced);
+    dualCfg.dualFanIndependent = false;
+    dualCfg.manualFansLinked = true;
+    dualCfg.showBiasedTemps = true;
+    dualCfg.maxReadErrors = 2;
+    IniConfig::ConvertTemperatureUnit(dualCfg, true);
+
+    auto recTr = std::make_shared<DualFanRecorderTransport>();
+    SmartCurveEngine eng(dualCfg, recTr);
+    eng.SetFanCount(p1->fanCount);
+
+    // Offset adjustment in Fahrenheit logs " F" (not " C")
+    eng.AdjustSensorOffset(0, +15);
+    assert(eng.Config().sensorOffsets[0].offs == 15);
+    assert(!eng.Snapshot().logs.empty());
+    assert(eng.Snapshot().logs.back().ends_with(" F"));
+
+    // Cool sensor (10C) with +15 offset clamps biasedTempC to >= 1 (not -5)
+    recTr->tempC = 10;
+    eng.StepCycle("11/27/2026 10:00:00");
+    assert(eng.Snapshot().sensors[0].biasedTempC == 1);
+
+    // Clear offset and verify linked Smart writes both fanIndex=0 and fanIndex=1
+    eng.AdjustSensorOffset(0, -15);
+    recTr->tempC = 76;
+    recTr->writes.clear();
+    eng.StepCycle("11/27/2026 10:00:02");
+    bool sawFan0 = false;
+    bool sawFan1 = false;
+    for (const auto& [idx, lvl] : recTr->writes) {
+        if (idx == 0 && lvl > 0 && lvl != 0x80) sawFan0 = true;
+        if (idx == 1 && lvl > 0 && lvl != 0x80) sawFan1 = true;
+    }
+    assert(sawFan0 && sawFan1);
+    assert(recTr->fanCtrl[0] == recTr->fanCtrl[1]);
+
+    // Lid close restores 0x80 on both fans AND subsequent StepCycle must NOT duplicate "Change Mode -> BIOS (0x80)"
+    recTr->writes.clear();
+    eng.OnLidStateChanged(true);
+    assert(recTr->fanCtrl[0] == 0x80 && recTr->fanCtrl[1] == 0x80);
+    const size_t logsBeforeStep = eng.Snapshot().logs.size();
+    eng.StepCycle("11/27/2026 10:00:04");
+    for (size_t i = logsBeforeStep; i < eng.Snapshot().logs.size(); ++i) {
+        assert(!eng.Snapshot().logs[i].contains("Change Mode -> BIOS (0x80)"));
+    }
+
+    // Re-open lid -> back to Smart, then MaxReadErrors forces 0x80 on both fans without duplicate BIOS log
+    eng.OnLidStateChanged(false);
+    eng.StepCycle("11/27/2026 10:00:06");
+    recTr->failRead = true;
+    eng.StepCycle("11/27/2026 10:00:08"); // error 1/2
+    eng.StepCycle("11/27/2026 10:00:10"); // error 2/2 -> failsafe 0x80 both fans
+    assert(eng.Snapshot().currentMode == FanMode::Bios);
+    assert(recTr->fanCtrl[0] == 0x80 && recTr->fanCtrl[1] == 0x80);
+    recTr->failRead = false;
+    const size_t logsBeforeRecover = eng.Snapshot().logs.size();
+    eng.StepCycle("11/27/2026 10:00:12");
+    for (size_t i = logsBeforeRecover; i < eng.Snapshot().logs.size(); ++i) {
+        assert(!eng.Snapshot().logs[i].contains("Change Mode -> BIOS (0x80)"));
+    }
+
+    // Linked Manual mode transition 3 -> 5 writes both fanIndex=0 and fanIndex=1 on dual-fan laptops
+    eng.SetMode(FanMode::Manual);
+    eng.SetManualFansLinked(true);
+    eng.SetFanManualLevel(0, 3);
+    eng.StepCycle("11/27/2026 10:00:13");
+    assert(recTr->fanCtrl[0] == 3 && recTr->fanCtrl[1] == 3);
+    eng.SetFanManualLevel(0, 5);
+    eng.StepCycle("11/27/2026 10:00:14");
+    assert(recTr->fanCtrl[0] == 5 && recTr->fanCtrl[1] == 5);
+
+    // Explicit Bios mode from Smart writes 0x80 on both fans even when fan2 drifted
+    eng.SetMode(FanMode::Smart);
+    eng.StepCycle("11/27/2026 10:00:15");
+    recTr->fanCtrl[1] = 5;
+    eng.SetMode(FanMode::Bios);
+    eng.StepCycle("11/27/2026 10:00:16");
+    assert(recTr->fanCtrl[0] == 0x80 && recTr->fanCtrl[1] == 0x80);
+
+    // 5. VirtualEcTransport ReadTelemetry resets stale outState cleanly on injected read error
+    VirtualEcTransport virt(*p1);
+    assert(virt.Initialize());
+    EcRawState virtState;
+    assert(virt.ReadTelemetry(virtState));
+    assert(virtState.valid);
+
+    virtState.rawSensors[0] = 77;
+    virtState.fan1Ctrl = 5;
+    virt.InjectReadError(true);
+    assert(!virt.ReadTelemetry(virtState));
+    assert(!virtState.valid);
+    assert(virtState.rawSensors[0] == 0);
+    assert(virtState.fan1Ctrl == 0x80);
+}
+
 } // namespace
 
 int main() {
@@ -751,6 +1133,9 @@ int main() {
     TestNoTachometerTransportDoesNotRaiseFanStall();
     TestCriticalTempDecouplingAndUseTwr();
     TestTransientEcContentionGraceAndFrameBudget();
+    TestManualCriticalEscalationCurveSanitizeAndAutoFix();
+    TestProductionGuardsPassiveModeAndTransportMetadata();
+    TestAuditBugFixesAndRegressions();
     std::cout << "All TPFanCtrl3 C++26 core unit tests passed.\n";
     return 0;
 }
