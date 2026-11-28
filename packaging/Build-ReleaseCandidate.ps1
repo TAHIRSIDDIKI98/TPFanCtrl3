@@ -93,8 +93,20 @@ TPFanCtrl3 v$Version ($Arch) - Release Candidate Package
 =========================================================
 
 Quick Portable Run (No Install Required):
-  1. Right-click TPFanCtrl3.exe -> Run as administrator
-     (Admin elevation is required for WMI ACPI thermal zones & PawnIO Direct EC.)
+  1. Double-click TPFanCtrl3.exe and click Yes on the Windows UAC prompt.
+     The app always asks for administrator rights because fan control talks to
+     the embedded controller; Windows shows the prompt once per launch.
+  2. That is all. First run creates TPFanControl.ini next to the exe.
+
+For Direct EC Fan Control and the RPM Tachometer (recommended):
+  Install PawnIO 2.2 or newer from an elevated terminal:
+       winget install namazso.PawnIO
+  PawnIO ships the required EC modules (LpcThinkpadEC.bin, LpcACPIEC.bin) in
+  C:\Program Files\PawnIO\ - nothing needs to be copied by hand.
+  Start TPFanCtrl3.exe afterwards; the status row shows the live EC port pair,
+  the fan level register and real RPM.
+  Without PawnIO the app still starts and shows temperatures, but it cannot
+  drive the fan (the fallback WMI tier has no fan write path).
 
 Full System Installation (Program Files + Start Menu + Optional Service):
   1. Open an elevated PowerShell window in this folder.
@@ -102,9 +114,9 @@ Full System Installation (Program Files + Start Menu + Optional Service):
        powershell -ExecutionPolicy Bypass -File .\Install-TPFanCtrl3.ps1
      (Add -InstallService to register the headless Session-0 Windows Service.)
 
-For HVCI / Core Isolation Direct EC Fan Control & RPM Tachometer:
-  Install signed PawnIO 2.2+ and copy LpcThinkpadEC.bin / LpcACPIEC.bin modules
-  into C:\Program Files\PawnIO\ before launching TPFanCtrl3.exe.
+Windows SmartScreen:
+  This build is not code-signed, so the first launch may show
+  "Windows protected your PC".  Click "More info" -> "Run anyway".
 
 Uninstall:
   powershell -ExecutionPolicy Bypass -File .\Uninstall-TPFanCtrl3.ps1

@@ -19,8 +19,10 @@ no Qt and no third-party libraries.
 
 ### Install
 
-**Portable** — right-click `TPFanCtrl3.exe` → **Run as administrator**.
-Administrator rights are required for WMI ACPI thermal zones and PawnIO direct EC access.
+**Portable — just run it.** Double-click `TPFanCtrl3.exe` and accept the Windows UAC prompt.
+The executable always requests administrator rights (fan control talks to the embedded controller),
+so Windows asks once per launch; there is no separate "run as administrator" step and no installer,
+DLL or runtime to place first. First launch creates `TPFanControl.ini` beside the exe.
 
 **Full install** — elevated PowerShell in the extracted folder:
 
@@ -30,14 +32,18 @@ powershell -ExecutionPolicy Bypass -File .\Install-TPFanCtrl3.ps1
 
 Add `-InstallService` to also register the headless Windows service.
 
-For direct EC control and the RPM tachometer, install PawnIO 2.2+ and place the EC modules in
-`C:\Program Files\PawnIO\`:
+For direct EC fan control and the RPM tachometer, install PawnIO 2.2 or newer once:
 
 ```powershell
 winget install namazso.PawnIO
 ```
 
-Then copy `LpcThinkpadEC.bin` and `LpcACPIEC.bin` into that folder before launching.
+PawnIO ships the ThinkPad EC modules (`LpcThinkpadEC.bin`, `LpcACPIEC.bin`) in
+`C:\Program Files\PawnIO\`, so nothing has to be copied by hand — start the app afterwards and the
+status row shows the live EC port pair, fan level register and real RPM.
+
+Without PawnIO the app still starts and reads temperatures, but it cannot drive the fan; the WMI
+fallback tier has no fan write path. This is the only optional dependency.
 
 Uninstall: `powershell -ExecutionPolicy Bypass -File .\Uninstall-TPFanCtrl3.ps1`
 (add `-PurgeConfig` to remove saved INI and logs).
@@ -57,11 +63,12 @@ A standalone `TPFanCtrl3.exe` and `SHA256SUMS.txt` are attached to this release 
 
 ### Known limitations
 
-- The binary is **not code-signed**, so Windows SmartScreen shows a warning on first launch
-  ("More info" → "Run anyway"). Signing requires a certificate the project does not have.
+- The binary is **not code-signed**, so Windows SmartScreen may show "Windows protected your PC"
+  on first launch: click **More info → Run anyway**. Signing requires a certificate the project does
+  not have.
 - Only **x64** is built; there is no ARM64 package for this release.
-- Without Administrator rights or PawnIO, the app still runs in WMI mode: real temperatures, but no
-  raw EC fan writes or RPM. This is by design, not a failure.
+- Without PawnIO the app still runs in WMI mode: real temperatures, but no raw EC fan writes or RPM.
+  This is by design, not a failure.
 - Lid-close, suspend/resume (`PBT_APMSUSPEND`) and AC↔battery profile switching have not been
   exercised on hardware yet.
 - The native UI (tabs, gauge arcs, heatmap, glitch shader, mini-HUD, classic dialog, DPI 100/125/150%)

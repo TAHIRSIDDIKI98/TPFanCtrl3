@@ -19,6 +19,16 @@
       />
     </dependentAssembly>
   </dependency>
+  <!-- Fan control writes to the embedded controller, so the app always starts elevated:
+       double-clicking the exe raises the standard UAC prompt instead of running in a
+       limited mode that cannot reach the EC. -->
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="requireAdministrator" uiAccess="false" />
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
   <asmv3:application>
     <asmv3:windowsSettings>
       <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>

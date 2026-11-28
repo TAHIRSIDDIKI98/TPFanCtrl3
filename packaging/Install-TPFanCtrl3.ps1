@@ -94,5 +94,5 @@ if (-not (Test-Path "$env:ProgramFiles\PawnIO\PawnIOLib.dll")) {
     Write-Host "Note: PawnIOLib.dll was not detected in '$env:ProgramFiles\PawnIO\'." -ForegroundColor Yellow
     Write-Host "      Without PawnIO, TPFanCtrl3 uses Tier 1 WMI/ACPI temperatures (no raw EC RPM/fan writes)." -ForegroundColor Yellow
     Write-Host "      To enable HVCI-safe Direct EC control, install PawnIO (winget install namazso.PawnIO)" -ForegroundColor Yellow
-    Write-Host "      and place LpcThinkpadEC.bin / LpcACPIEC.bin in '$env:ProgramFiles\PawnIO\'." -ForegroundColor Yellow
+    Write-Host "      PawnIO already ships the required EC modules in '$env:ProgramFiles\PawnIO\'." -ForegroundColor Yellow
 }
