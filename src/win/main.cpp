@@ -793,9 +793,9 @@ struct AppRuntime {
         if (!engine) return;
         const auto& snap = engine->Snapshot();
         if (hasPrevTelemetry) {
-            if (config.fanBeepFreq > 0 && config.fanBeepDurationMs > 0) {
+            if (config.fanBeep[0] > 0 && config.fanBeep[1] > 0) {
                 if ((snap.emergencyActive && !prevEmergency) || (snap.fan1Ctrl != prevFan1Ctrl)) {
-                    TriggerFanBeep(config.fanBeepFreq, config.fanBeepDurationMs);
+                    TriggerFanBeep(config.fanBeep[0], config.fanBeep[1]);
                 }
             }
             if (!config.noBallons) {

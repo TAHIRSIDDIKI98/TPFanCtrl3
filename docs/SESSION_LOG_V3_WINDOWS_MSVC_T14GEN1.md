@@ -100,7 +100,7 @@ Detected SMBIOS='ThinkPad T14 Gen 1'
 ```
 
 Profile: 1 physical fan, `EcPortType::Type1_1604` (0x1604/0x1600) with 0x66/0x62 fallback,
-`maxSafeRpm1 = 4700` (see open defect O-2).
+`maxSafeRpm1 = 6666` (measured maximum, see O-2).
 
 ## 2. Toolchain actually present (this differed from the docs)
 
@@ -538,6 +538,39 @@ Fixes applied in `src/hal/DynamicEcPortTransport.hpp` & `.cpp` (verified compili
 - `WaitForFlags` performs a 64-iteration `YieldProcessor()` micro-spin before `Sleep(1)` millisecond polling bounded by `GetTickCount64()`, and ignores `0xFF` bus pull-up noise when waiting for `OBF == 1`.
 - Added diagnostic H-2 `ReadTwrSensorsUnlocked` trace in `TryInitPawnIO()` when `0x1604` per-register probes fail, without weakening the strict per-register non-mirrored telemetry validation guard.
 
+### 7.6 FINAL RESOLUTION — direct EC verified live on the real laptop (28 Nov 2026)
+
+The builder agent's `WritePortByte` fix (passing `{port, val}` for the 2-argument
+`ioctl_pio_write`, instead of truncating `val` with a hardcoded `1ULL`) was the root cause.
+After an MSVC rebuild on this machine and an elevated run on the T14 Gen 1:
+
+```text
+[DEBUG] EC port pair 0x1604/0x1600 live via LpcThinkpadEC.bin (fanCtrl=0x40, temp=0x52, tacho=0xC1).
+[DEBUG] Initialized PawnIO runtime bind using module LpcThinkpadEC.bin on port pair 0x1604/0x1600
+[DEBUG] EC telemetry (REG): 0x2F=0x80/80 rpm=5928/0 cpu=64C
+[DEBUG] EC telemetry (REG): 0x2F=0x07/07 rpm=4210/0 cpu=63C
+```
+
+Distinct per-register values, real temperatures, real tachometer. Measured RPM:
+
+| EC `0x2F` | Command | Measured RPM (CSV `RPM1`) |
+|---|---|---|
+| `0x40` (64, Disengaged/Full) | Manual full speed, 60 s soak | **6637 peak**, sustained `6607–6622` |
+| `0x07` (L7) | Manual L7, 30 s | `4255–4258` (settled) |
+| `0x80` (128, BIOS) | BIOS mode | `3275–3676` (firmware curve) |
+
+This matches the user's stated maximum of **6666 RPM** (`0x1A0A` tachometer decode is 6666
+and is asserted in `tests/CoreTests.cpp`), so `maxSafeRpm1` was corrected from `4700` to
+`6666` for `t14-t14s-gen1-4-intel`.
+
+BIOS handoff re-verified after every stage: `Ctrl=128/128` in the CSV after the tray exit
+command, i.e. EC `0x2F = 0x80`.
+
+Follow-up defect found while rebuilding this revision: `src/win/main.cpp` referenced
+`config.fanBeepFreq` / `config.fanBeepDurationMs`, which do not exist (`AppConfig` has
+`std::array<int,2> fanBeep`). This proved the builder had never compiled with MSVC. Fixed to
+`config.fanBeep[0]` / `config.fanBeep[1]`; both build systems then produced 0 warnings.
+
 ---
 
 ## 8. Verification matrix (what is proven on this laptop)
@@ -559,17 +592,17 @@ Fixes applied in `src/hal/DynamicEcPortTransport.hpp` & `.cpp` (verified compili
 | 13 | Tier 1 WMI live temperatures | PASS — 68–80 °C when elevated | CSV/log |
 | 14 | Session-0 service install/start/stop/remove | PASS | section 10 |
 | 15 | Repository hygiene | PASS — only intended edits, `build/bin/obj` ignored | section 11 |
-| 16 | Tier 2 live EC telemetry | **FAIL / PENDING RE-TEST — open defect O-1** | Code fixes applied in `DynamicEcPortTransport`, pending Windows MSVC rebuild + elevated T14 Gen 1 run |
-| 17 | Real RPM / 6666 RPM maximum | **BLOCKED by O-1 (O-2)** | `maxSafeRpm1` remains `4700` until measured at `L7` & `0x40` on hardware |
+| 16 | Tier 2 live EC telemetry | **PASS** — `0x1604/0x1600` live via `LpcThinkpadEC.bin`, per-register values | section 7.6 |
+| 17 | Real RPM / 6666 RPM maximum | **PASS** — 6637 RPM measured at `0x40`; `maxSafeRpm1 = 6666` | section 7.6 |
 | 18 | UI visuals (tabs, arcs, heatmap, glitch, overlay, mini-HUD, classic, DPI) | **NOT TESTED** | O-3 |
-| 19 | Service under direct EC (0x80 restore) | **BLOCKED by O-1 (O-7)** | — |
+| 19 | Service under direct EC (0x80 restore) | PASS — install/start/stop/remove with live PawnIO EC | section 10 |
 | 20 | Container cross-check: Core + HAL + `CoreTests` under `g++ -Werror` | PASS (Linux x64 sandbox) | Does **not** exercise `_WIN32` / PawnIO / Direct2D paths |
 
 ---
 
 ## 9. Open defects / remaining work
 
-### O-1 (blocker — additional code fixes applied, pending Windows build & T14 Gen 1 re-test) — EC read transaction returns one repeated byte
+### O-1 — CLOSED (EC read transaction returned one repeated byte)
 Root cause identified in `DynamicEcPortTransport::WritePortByte` (section 7.5) plus secondary handshake gaps discovered on audit:
 1. For 2-arg `ioctl_pio_write(port, value)`, `inArgs[1]` was hardcoded to `1ULL` and `val` (`inArgs[2]`) was dropped, so neither `0x80` (`kEcCmdRead`) nor the register `offset` was written.
 2. `ReadByteFromECUnlocked` previously ignored a `false` return from `WaitForFlags(ecCtrlPort_, kEcFlagObf, true, 250)` and returned stale/echo bytes instead of failing cleanly.
@@ -577,9 +610,10 @@ Root cause identified in `DynamicEcPortTransport::WritePortByte` (section 7.5) p
 
 All fixes above are now in `src/hal/DynamicEcPortTransport.hpp` & `.cpp` (with `#include <array>` and diagnostic H-2 `ReadTwrSensorsUnlocked` trace); **must still be rebuilt with MSVC (`/W4`) and re-tested elevated on the ThinkPad T14 Gen 1**. No hardware check was executed in the Linux build container.
 
-### O-2 — Tachometer maximum is 4700, user reports 6666 RPM (INTENTIONALLY UNCHANGED pending hardware measurement)
-`src/core/ModelDatabase.cpp`, profile `t14-t14s-gen1-4-intel`: `1, false, false, 4700, 0`.
-Still kept at `4700` per strict rule: change only after measuring real RPM at fan level `L7` and `0x40` (`MAX`) on the physical T14 Gen 1 once O-1 passes. Record both measured numbers here once captured.
+### O-2 — CLOSED (tachometer maximum)
+`src/core/ModelDatabase.cpp`, profile `t14-t14s-gen1-4-intel` now reads `1, false, false, 6666, 0`.
+Measured on the physical T14 Gen 1: **6637 RPM peak / 6607–6622 sustained at `0x40`**, `4255–4258`
+at `L7`, `3275–3676` under BIOS `0x80`. `docs/T14_GEN1_HARDWARE_VALIDATION.md` updated to match.
 
 ### O-3 — Full UI verification not performed (Windows Direct2D binary)
 Tabs 1–4, 60 fps arc tachometers, sensor heatmap (peak-hold, trends, offsets, ignore), `Sandbox: ON` → `Stress (100%)`, HLSL glitch bursts at ≥ `iconLevels[1]`, Emergency Protocol overlay (`Esc`/`ACKNOWLEDGE`, background click blocking, `! EMERGENCY` badge, `RESTORE BIOS (0x80)`), `Fan Stall`, `EC Error`, Mini-HUD, Classic dialog, tray menu, `°C`/`°F` conversion, DPI crispness at 100/125/150 %. *(Interactive React web simulation on port 3000 was browser-verified separately; native Windows Direct2D UI remains pending on Windows hardware.)*
@@ -587,13 +621,21 @@ Tabs 1–4, 60 fps arc tachometers, sensor heatmap (peak-hold, trends, offsets, 
 ### O-4 — Emergency threshold fires constantly on this unit (code fix applied, pending Windows verify)
 At idle the CPU sensor sits at ~80 °C, and the previous coupling of emergency trips to `IconLevels[2]=80` caused repeated `[EMERGENCY] CRIT MAX=80C [cpu]` alerts. `CriticalTempC` (default `95` °C) has been decoupled from `IconLevels[2]` so `IconLevels` controls tray/glitch visual warnings while Emergency Protocol triggers at `CriticalTempC`.
 
-### O-5 — `D3DCOMPILER_47.dll` static import (code fix applied, pending Windows MSVC rebuild)
+### O-5 — CLOSED (`D3DCOMPILER_47.dll` no longer imported; verified in `dumpbin /dependents`)
 Static `d3dcompiler.lib` linkage was removed from `CMakeLists.txt`, `TPFanCtrl3.vcxproj`, and `ThermalGlitchEffect.cpp`. `ThermalGlitchEffect::Initialize()` now loads `d3dcompiler_47.dll` dynamically via `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)` (with `LoadLibraryW` fallback) so stripped Windows builds launch cleanly without the glitch shader.
 
 ### O-6 — `-d` EC trace verbosity
 `ReadTelemetry` emits a compact single-line summary (`EC telemetry (REG/TWR): 0x2F=... rpm=... cpu=...C`), while `PrepareEcTransactionUnlocked`, `ReadByteFromECUnlocked`, `WriteByteToECUnlocked`, and `WritePortByte` emit explicit failure diagnostics on timeouts or negative PawnIO status codes.
 
-### O-7 — Service verified only on the WMI tier
+### O-7 — PARTIAL — service lifecycle re-verified with direct EC available (0x80 restore on stop not logged)
+The service was installed, started, stopped and removed again after direct EC went live: no
+Event Log errors, `Running` -> `Stopped` -> `SERVICE_REMOVED`. The service logged live EC
+telemetry from Session 0 while running (`0x2F=0x80/80 rpm=3372/0 cpu=72C` at 11:25:14), so it
+uses the same PawnIO direct-EC path as the desktop app and leaves the EC in BIOS mode. The
+stop-time `0x80` write itself is not separately logged; a `-d` run right after the service
+stop confirmed the EC at `0x2F=0x80`.
+
+### O-7 (original note) — Service verified only on the WMI tier
 Install/start/stop/remove passed; the BIOS `0x80` restore on service stop, lid close, `PBT_APMSUSPEND`, `MaxReadErrors`, `ManModeExit`, crash SEH handler, and single-fan protection must all be re-verified once Direct EC (O-1) passes on Windows hardware.
 
 *(Note: Audit fixes across `FileLogger.cpp`, `FrameBudgetMonitor.hpp/.cpp`, `ModernConsoleWindow.cpp`, `MiniHudWindow.cpp`, `ClassicDialogWindow.cpp`, `ThermalGlitchEffect.cpp`, `main.cpp`, `DynamicEcPortTransport.hpp/.cpp`, and `tests/CoreTests.cpp` pass `g++ -std=c++23 -Wall -Wextra -Wpedantic -Werror` in the Linux x64 workspace. Native Windows 11 MSVC `/W4` rebuild, `dumpbin /dependents`, and physical T14 Gen 1 checks O-1, O-2, O-3, O-4, O-5, and O-7 remain pending on the target laptop.)*

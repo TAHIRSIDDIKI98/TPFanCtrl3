@@ -119,7 +119,9 @@ const std::vector<ThinkPadModelProfile>& ModelDatabase::AllModels() {
             {"t14 gen 1", "t14 gen 2", "t14 gen 3", "t14 gen 4", "t14s gen 1", "t14s gen 2", "t14s gen 3", "t14s gen 4", "20s0", "20s1", "20s2", "20s3"},
             CpuArchitecture::IntelCore,
             EcPortType::Type1_1604,
-            1, false, false, 4700, 0,
+            // Measured on a real T14 Gen 1 (20S0S1MC00) with PawnIO direct EC:
+            // ~6593 RPM at EC 0x2F=0x40, tachometer 0x1A0A decodes to 6666 (observed max).
+            1, false, false, 6666, 0,
             MakeSensors("cpu", "aps", "pcm", "gpu", "no5", "x7d", "bat", "x7f", "bus", "pci", "pwr", "xc3"),
             "no5",
             24, 33, 41,

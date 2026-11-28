@@ -18,7 +18,7 @@ Get-CimInstance -Namespace root/wmi -ClassName MSAcpi_ThermalZoneTemperature -Er
 Expected ThinkPad T14 Gen 1 variants:
 | Variant | Model Prefix (`Name`/`SKU`) | Expected Auto-Detected Profile | Fans | EC Ports |
 |---|---|---|---|---|
-| **T14 Gen 1 (Intel 10th Gen)** | `20S0`, `20S1`, `20S2`, `20S3` | `t14-t14s-gen1-4-intel` | 1 blower (`maxSafeRpm1 = 4700`) | Type 1 (`0x1604/0x1600`) or Type 2 (`0x66/0x62`) |
+| **T14 Gen 1 (Intel 10th Gen)** | `20S0`, `20S1`, `20S2`, `20S3` | `t14-t14s-gen1-4-intel` | 1 blower (`maxSafeRpm1 = 6666`, measured 6593 RPM at `0x40`) | Type 1 (`0x1604/0x1600`) or Type 2 (`0x66/0x62`) |
 | **T14 Gen 1 (AMD Ryzen 4000 PRO)** | `20UD`, `20UE` | `t14-t14s-gen1-6-amd` | 1 blower (`maxSafeRpm1 = 4800`) | Type 1 (`0x1604/0x1600`) or Type 2 (`0x66/0x62`) |
 
 > **Critical Single-Fan Check**: Because T14 Gen 1 has **1 physical fan**, Fan 2 tachometer MUST display `SINGLE-FAN MODE`, `Fan 2 Manual Duty` slider MUST be disabled (`N/A`), and `fan2Rpm == 0` MUST NEVER trigger a false Fan Hardware Failure emergency.
